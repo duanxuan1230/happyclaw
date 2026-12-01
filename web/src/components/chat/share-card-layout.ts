@@ -20,8 +20,9 @@ export interface CanvasLimits {
 }
 
 /**
- * The largest canvas an export can use. iOS Safari caps the area and the long
- * side; elsewhere html-to-image scales any side above 16384 down itself.
+ * The largest single canvas. iOS Safari caps the area and the long side; a
+ * long side of 16384 is one every desktop browser draws. Only a browser that
+ * cannot encode an image band by band exports through one canvas.
  */
 export function canvasLimits(ios: boolean): CanvasLimits {
   return ios
@@ -53,17 +54,20 @@ export function exportPixelRatio(
 }
 
 export interface ShareCardPlan {
-  /** The ratio to export the measured card at. */
+  /** The ratio to export the measured card at: 2x, or 3x on the phone card. */
   pixelRatio: number;
   /** Lay the card out at this width and plan again instead of exporting it. */
   relayoutWidth?: number;
 }
 
 /**
- * How to export a measured card. A phone card narrower than the default one
- * is about 1.6× as tall, so a long reply soon gets cut or hits the canvas's
- * long side; it is kept only while it shows the whole reply at no less than
- * the default card's 2x, and otherwise falls back to the default width.
+ * How to export a measured card. It goes out as one image at 2x (3x for the
+ * phone card) however long it is: the image is encoded a band of rows at a
+ * time, so no canvas limit lowers the ratio. A phone card narrower than the
+ * default one is about 1.6× as tall, so a long reply soon gets cut and makes
+ * a long, narrow image; it is kept only while it is whole and one canvas
+ * could still hold it at the default card's 2x, and otherwise falls back to
+ * the default width.
  */
 export function planShareCardExport(
   card: ShareCardBox,
@@ -71,17 +75,24 @@ export function planShareCardExport(
   limits: CanvasLimits,
 ): ShareCardPlan {
   const phoneLayout = phone && card.width < SHARE_CARD_DEFAULT_WIDTH;
-  const pixelRatio = exportPixelRatio(
-    card.width,
-    card.height,
-    phoneLayout ? PHONE_EXPORT_PIXEL_RATIO : DEFAULT_EXPORT_PIXEL_RATIO,
-    limits,
-  );
   if (
     phoneLayout &&
-    (card.clipped || pixelRatio < DEFAULT_EXPORT_PIXEL_RATIO)
+    (card.clipped ||
+      exportPixelRatio(
+        card.width,
+        card.height,
+        PHONE_EXPORT_PIXEL_RATIO,
+        limits,
+      ) < DEFAULT_EXPORT_PIXEL_RATIO)
   ) {
-    return { pixelRatio, relayoutWidth: SHARE_CARD_DEFAULT_WIDTH };
+    return {
+      pixelRatio: PHONE_EXPORT_PIXEL_RATIO,
+      relayoutWidth: SHARE_CARD_DEFAULT_WIDTH,
+    };
   }
-  return { pixelRatio };
+  return {
+    pixelRatio: phoneLayout
+      ? PHONE_EXPORT_PIXEL_RATIO
+      : DEFAULT_EXPORT_PIXEL_RATIO,
+  };
 }

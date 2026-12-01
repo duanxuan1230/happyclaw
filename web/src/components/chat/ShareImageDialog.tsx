@@ -1,9 +1,9 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { Download, Copy, Check } from 'lucide-react';
-import { toCanvas } from 'html-to-image';
+import { toSvg } from 'html-to-image';
 import { Message } from '../../stores/chat';
-import { downloadFromDataUrl } from '../../utils/download';
+import { saveImageFile } from '../../utils/download';
 import { showToast } from '../../utils/toast';
 import { isIOSDevice } from '../../utils/url';
 import { ShareCardRenderer } from './ShareCardRenderer';
@@ -13,9 +13,11 @@ import {
   SHARE_CARD_PADDING,
   SHARE_CARD_PHONE_WIDTH,
   canvasLimits,
+  exportPixelRatio,
   planShareCardExport,
   type ShareCardBox,
 } from './share-card-layout';
+import { canEncodePngInBands, encodePng } from '../../lib/png-encode';
 import { useIsPhone } from '../layout/phone';
 import { resolveAgentDisplayIdentity } from '../../utils/agent-identity';
 import { useAuthStore } from '../../stores/auth';
@@ -47,6 +49,8 @@ interface ImageOverlay {
   y: number;
   width: number;
   height: number;
+  /** Rows (card coordinates) the image shows in: the reply's visible area. */
+  clip?: [number, number];
 }
 
 /**
@@ -279,10 +283,28 @@ function isSafeImageOverlay(
   return overlay !== null && isSafeOverlayImageSrc(overlay.src);
 }
 
+/**
+ * The card's images to paint over its SVG. One in the reply is kept to the
+ * reply's visible area, and one wholly past a cut reply's end is left out:
+ * the content area hides it, so it must not land on the footer.
+ */
 function collectImageOverlays(container: HTMLElement): ImageOverlay[] {
   const rootRect = container.getBoundingClientRect();
+  const body = container.querySelector('[data-share-card-body]');
+  const bodyRect = body?.getBoundingClientRect();
   return Array.from(container.querySelectorAll('img'))
-    .map((img) => getImageContentRect(img, rootRect))
+    .map((img) => {
+      const overlay = getImageContentRect(img, rootRect);
+      if (!overlay || !body || !bodyRect || !body.contains(img)) return overlay;
+      const clip: [number, number] = [
+        bodyRect.top - rootRect.top,
+        bodyRect.bottom - rootRect.top,
+      ];
+      if (overlay.y >= clip[1] || overlay.y + overlay.height <= clip[0]) {
+        return null;
+      }
+      return { ...overlay, clip };
+    })
     .filter(isSafeImageOverlay);
 }
 
@@ -295,42 +317,152 @@ function loadOverlayImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function paintImageOverlays(
-  canvas: HTMLCanvasElement,
-  root: HTMLElement,
+interface LoadedOverlay {
+  overlay: ImageOverlay;
+  img: HTMLImageElement;
+}
+
+/** The overlays whose image loads; a failed one keeps the SVG's own render. */
+async function loadOverlays(
   overlays: ImageOverlay[],
-): Promise<void> {
-  if (overlays.length === 0) return;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const rootRect = root.getBoundingClientRect();
-  const scaleX = canvas.width / Math.max(rootRect.width, 1);
-  const scaleY = canvas.height / Math.max(rootRect.height, 1);
-
-  // Load concurrently for speed, but draw sequentially in overlays order so
-  // that any future case with positionally-overlapping images preserves DOM
-  // paint order (later in the list = drawn last = visually on top). Today's
-  // chat markdown is block flow with no overlaps; this is defence in depth.
+): Promise<LoadedOverlay[]> {
   const loaded = await Promise.all(
     overlays.map((overlay) =>
       loadOverlayImage(overlay.src).then(
-        (img) => ({ overlay, img }) as const,
+        (img) => ({ overlay, img }),
         () => null,
       ),
     ),
   );
-  for (const entry of loaded) {
-    if (!entry) continue; // load failed — leave the html-to-image render in place
-    const { overlay, img } = entry;
-    ctx.drawImage(
-      img,
-      overlay.x * scaleX,
-      overlay.y * scaleY,
-      overlay.width * scaleX,
-      overlay.height * scaleY,
-    );
+  return loaded.filter((entry): entry is LoadedOverlay => entry !== null);
+}
+
+/** Loads the card's SVG the way html-to-image's own toCanvas does. */
+function loadCardImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      img
+        .decode()
+        .catch(() => undefined)
+        .then(() => requestAnimationFrame(() => resolve(img)));
+    };
+    img.onerror = () => reject(new Error('卡片渲染失败'));
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.src = url;
+  });
+}
+
+/**
+ * Draws the card and its image overlays, in CSS px, onto `ctx`; overlays
+ * wholly outside `rows` are skipped.
+ */
+function paintCard(
+  ctx: CanvasRenderingContext2D,
+  svg: HTMLImageElement,
+  overlays: LoadedOverlay[],
+  width: number,
+  height: number,
+  rows: [number, number] = [0, height],
+) {
+  ctx.drawImage(svg, 0, 0, width, height);
+  // In DOM order: a later image is drawn over an earlier one.
+  for (const { overlay, img } of overlays) {
+    if (overlay.y >= rows[1] || overlay.y + overlay.height <= rows[0]) continue;
+    ctx.save();
+    if (overlay.clip) {
+      const [top, bottom] = overlay.clip;
+      ctx.beginPath();
+      ctx.rect(0, top, width, bottom - top);
+      ctx.clip();
+    }
+    ctx.drawImage(img, overlay.x, overlay.y, overlay.width, overlay.height);
+    ctx.restore();
   }
+}
+
+// Rows per band: a 1200px card at 2x makes a 2400 × 1024 canvas, far inside
+// what iOS allows.
+const BAND_ROWS = 1024;
+
+/** The dialog closed while its image was still being drawn. */
+class ShareImageCancelled extends Error {}
+
+/**
+ * The card as one PNG at `ratio`. The image is drawn a band of rows at a time
+ * on a small canvas and encoded as it goes, so its height is not bound by the
+ * largest canvas a browser allows. A browser without the encoder draws it on
+ * one canvas, at a lower ratio where that canvas would be too large. Once
+ * `wanted` turns false the next band stops the work.
+ */
+async function renderCardPng(
+  card: HTMLElement,
+  svg: HTMLImageElement,
+  overlays: LoadedOverlay[],
+  ratio: number,
+  wanted: () => boolean,
+): Promise<Blob> {
+  const rect = card.getBoundingClientRect();
+  const cssWidth = svg.naturalWidth || rect.width;
+  const cssHeight = svg.naturalHeight || rect.height;
+  const canvas = document.createElement('canvas');
+  try {
+    if (!canEncodePngInBands()) {
+      const fallback = exportPixelRatio(
+        cssWidth,
+        cssHeight,
+        ratio,
+        canvasLimits(isIOSDevice()),
+      );
+      canvas.width = Math.round(cssWidth * fallback);
+      canvas.height = Math.round(cssHeight * fallback);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法创建画布');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(fallback, fallback);
+      paintCard(ctx, svg, overlays, cssWidth, cssHeight);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/png'),
+      );
+      if (!blob) throw new Error('生成图片失败');
+      return blob;
+    }
+
+    const width = Math.round(cssWidth * ratio);
+    const height = Math.round(cssHeight * ratio);
+    canvas.width = width;
+    canvas.height = Math.min(BAND_ROWS, height);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('无法创建画布');
+    return await encodePng(
+      width,
+      height,
+      (y, count) => {
+        if (!wanted()) throw new ShareImageCancelled();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, count);
+        ctx.setTransform(ratio, 0, 0, ratio, 0, -y);
+        paintCard(ctx, svg, overlays, cssWidth, cssHeight, [
+          y / ratio,
+          (y + count) / ratio,
+        ]);
+        return ctx.getImageData(0, 0, width, count).data;
+      },
+      BAND_ROWS,
+    );
+  } finally {
+    // Let iOS reclaim the canvas right away.
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+interface ShareImage {
+  blob: Blob;
+  url: string;
 }
 
 export function ShareImageDialog({
@@ -342,11 +474,12 @@ export function ShareImageDialog({
   agentAvatarColor,
 }: ShareImageDialogProps) {
   const [state, setState] = useState<GenerateState>('generating');
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [image, setImage] = useState<ShareImage | null>(null);
   const [previewWidth, setPreviewWidth] = useState<number | null>(null);
   const [clipped, setClipped] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const cardRef = useRef<HTMLDivElement>(null);
+  const open = useRef(true);
   // Decided once: switching layouts mid-render would measure a stale card.
   const isPhone = useIsPhone();
   const [phone] = useState(isPhone);
@@ -375,7 +508,7 @@ export function ShareImageDialog({
 
   const generate = useCallback(async () => {
     setState('generating');
-    setDataUrl(null);
+    setImage(null);
     setPreviewWidth(null);
     setClipped(false);
     setErrorMsg('');
@@ -425,33 +558,58 @@ export function ShareImageDialog({
       flushSync(() => setClipped(card.clipped));
       setPreviewWidth(card.width);
       const imageOverlays = collectImageOverlays(el);
-      const canvas = await toCanvas(el, {
-        pixelRatio: plan.pixelRatio,
-        cacheBust: true,
-        includeQueryParams: true,
-        fetchRequestInit: { credentials: 'include' },
-        backgroundColor: '#ffffff',
-      });
-      await paintImageOverlays(canvas, el, imageOverlays);
-      const url = canvas.toDataURL('image/png');
-      setDataUrl(url);
+      const svg = await loadCardImage(
+        await toSvg(el, {
+          cacheBust: true,
+          includeQueryParams: true,
+          fetchRequestInit: { credentials: 'include' },
+          backgroundColor: '#ffffff',
+        }),
+      );
+      const blob = await renderCardPng(
+        el,
+        svg,
+        await loadOverlays(imageOverlays),
+        plan.pixelRatio,
+        () => open.current,
+      );
+      // A URL only for an image the open dialog shows, so none outlives it.
+      if (!open.current) return;
+      setImage({ blob, url: URL.createObjectURL(blob) });
       setState('preview');
     } catch (err) {
+      if (err instanceof ShareImageCancelled) return;
       setState('error');
       setErrorMsg(err instanceof Error ? err.message : '生成图片失败');
     }
   }, [baseWidth, phone]);
 
   useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     generate();
   }, [generate]);
 
+  useEffect(() => {
+    if (!image) return;
+    return () => URL.revokeObjectURL(image.url);
+  }, [image]);
+
   const [copied, setCopied] = useState(false);
 
-  const handleDownload = () => {
-    if (!dataUrl) return;
-    downloadFromDataUrl(dataUrl, `share-${Date.now()}.png`).catch((err) => {
-      console.error('Share image download failed:', err);
+  const handleSave = () => {
+    if (!image) return;
+    const file = new File([image.blob], `share-${Date.now()}.png`, {
+      type: image.blob.type,
+    });
+    // Within the tap: iOS opens the share sheet only there.
+    saveImageFile(file).catch((err) => {
+      console.error('Share image save failed:', err);
       showToast(
         '保存失败',
         err instanceof Error ? err.message : '图片保存出错，请重试',
@@ -459,19 +617,23 @@ export function ShareImageDialog({
     });
   };
 
-  const handleCopy = async () => {
-    if (!dataUrl) return;
-    try {
-      const res = await fetch(dataUrl);
-      const blob = await res.blob();
-      await navigator.clipboard.write([
-        new ClipboardItem({ [blob.type]: blob }),
-      ]);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch (err) {
+  const handleCopy = () => {
+    if (!image) return;
+    const failed = (err: unknown) => {
       console.error('Share image copy failed:', err);
-      showToast('复制失败', '浏览器不支持复制图片到剪切板，请使用下载');
+      showToast('复制失败', '浏览器不支持复制图片到剪切板，请使用保存');
+    };
+    try {
+      // Written within the tap, the image already in hand: Safari refuses a
+      // clipboard write that follows an await.
+      navigator.clipboard
+        .write([new ClipboardItem({ [image.blob.type]: image.blob })])
+        .then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+        }, failed);
+    } catch (err) {
+      failed(err);
     }
   };
 
@@ -515,10 +677,10 @@ export function ShareImageDialog({
               </div>
             )}
 
-            {state === 'preview' && dataUrl && (
+            {state === 'preview' && image && (
               <div className="flex justify-center">
                 <img
-                  src={dataUrl}
+                  src={image.url}
                   alt="分享预览"
                   className="block rounded-lg ring-1 ring-surface-border"
                   style={{
@@ -538,7 +700,7 @@ export function ShareImageDialog({
                 {copied ? <Check className="text-success" /> : <Copy />}
                 {copied ? '已复制' : '复制图片'}
               </Button>
-              <Button onClick={handleDownload}>
+              <Button onClick={handleSave}>
                 <Download />
                 保存图片
               </Button>

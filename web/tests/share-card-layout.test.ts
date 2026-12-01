@@ -40,6 +40,18 @@ describe('planShareCardExport', () => {
     });
   });
 
+  it('keeps 2x for a card no single canvas could hold at 2x', () => {
+    // The reply behind this: 720 × 18255 went out as one 0.9x image.
+    for (const limits of [android, ios]) {
+      expect(planShareCardExport(card(720, 18_255), false, limits)).toEqual({
+        pixelRatio: 2,
+      });
+    }
+    expect(planShareCardExport(card(1200, 20_100, true), false, ios)).toEqual({
+      pixelRatio: 2,
+    });
+  });
+
   it('keeps a short reply’s phone card at 3x', () => {
     expect(planShareCardExport(card(390, 3000), true, android)).toEqual({
       pixelRatio: 3,
@@ -49,11 +61,10 @@ describe('planShareCardExport', () => {
     });
   });
 
-  it('keeps the phone card while iOS still allows at least 2x', () => {
-    const plan = planShareCardExport(card(390, 5184), true, ios);
-    expect(plan.relayoutWidth).toBeUndefined();
-    expect(plan.pixelRatio).toBeGreaterThan(2);
-    expect(plan.pixelRatio).toBeLessThan(3);
+  it('keeps the phone card, at 3x, while one canvas could hold it at 2x', () => {
+    expect(planShareCardExport(card(390, 5184), true, ios)).toEqual({
+      pixelRatio: 3,
+    });
   });
 
   it('lays a phone card that cuts the reply out at 720', () => {
@@ -62,7 +73,7 @@ describe('planShareCardExport', () => {
     ).toMatchObject({ relayoutWidth: 720 });
   });
 
-  it('lays a phone card out at 720 once its long side drops it below 2x', () => {
+  it('lays a phone card out at 720 once one canvas would hold it below 2x', () => {
     // iOS: 14000 / 11975 ≈ 1.17x; Android: 16384 / 9000 ≈ 1.82x.
     expect(planShareCardExport(card(390, 11_975), true, ios)).toMatchObject({
       relayoutWidth: 720,
@@ -77,7 +88,7 @@ describe('planShareCardExport', () => {
       pixelRatio: 2,
     });
     expect(planShareCardExport(card(720, 20_100, true), true, ios)).toEqual({
-      pixelRatio: exportPixelRatio(720, 20_100, 2, ios),
+      pixelRatio: 2,
     });
   });
 
