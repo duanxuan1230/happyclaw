@@ -39,6 +39,12 @@ export const SINGLE_USER_HOST_CONTAINER_REFUSAL =
   '单人宿主机模式不运行 Docker 工作区；请把工作区改为宿主机模式或切回多人模式。';
 export const AGY_RUNNER_CONTAINER_REFUSAL =
   'AGY Runner 需要宿主机已安装 agy 二进制并完成编译（npm run build）。';
+/**
+ * Host launch blocked by MacosKeychainCredentialConflictError. Retrying reads
+ * the same Keychain and provider state, so the turn ends here with this hint.
+ */
+export const KEYCHAIN_OAUTH_CONFLICT_NOTICE =
+  '无法安全同步 macOS Keychain OAuth 凭据：这个模型连接保存的登录和本机 Claude Code 刷新过的登录都变了，无法判断该用哪一份，重试也不会好。请切回原来的模型，或在设置里重新登录这个连接，然后重新发送。';
 import { DEFAULT_AGY_MODEL, resolveAgyBinary } from './agy-runner/models.js';
 import { resolveAgyProfileHomeDir } from './agy-runner/oauth.js';
 import { logger } from './logger.js';
@@ -56,6 +62,10 @@ import {
   loadPluginMcpDefinitions,
 } from './effective-mcp-manifest.js';
 import { resolveHostNodeBinary } from './node-resolver.js';
+import {
+  buildAgentRunner,
+  isAgentRunnerDistStale,
+} from './agent-runner-build.js';
 import {
   AdditionalMountValidationError,
   loadMountAllowlist,
@@ -82,11 +92,13 @@ import {
   shellQuoteEnvLines,
   writeCredentialsFile,
   buildClaudeAiOauthPayload,
+  providerOAuthGrantIdIfCurrent,
   providerToConfig,
   updateProviderOAuthCredentialsIfCurrent,
 } from './runtime-config.js';
 import { updateProviderSessionCredentials } from './provider-session-credentials.js';
 import {
+  MacosKeychainCredentialConflictError,
   removeClaudeKeychainOAuth,
   syncClaudeKeychainOAuth,
 } from './macos-keychain-credentials.js';
@@ -4764,6 +4776,14 @@ export async function runHostAgent(
         effectiveOauth = await syncClaudeKeychainOAuth(resolvedSessionsDir, {
           providerId: hostSelectedProfileId ?? '',
           claudeAiOauth: effectiveOauth,
+          // Which sign-in this credential is, so a new one since the last
+          // Keychain write can replace a stale refresh left in the item.
+          grantId: hostSelectedProfileId
+            ? providerOAuthGrantIdIfCurrent(
+                hostSelectedProfileId,
+                effectiveOauth,
+              )
+            : undefined,
           folder: group.folder,
           persistRefreshedCredentials: (expected, refreshed) => {
             if (!hostSelectedProfileId) return false;
@@ -4780,6 +4800,14 @@ export async function runHostAgent(
           { folder: group.folder, err },
           'Failed to reconcile macOS Keychain OAuth credentials',
         );
+        if (err instanceof MacosKeychainCredentialConflictError) {
+          // Deterministic: settled at once with the hint, no retry.
+          return {
+            status: 'error',
+            result: `宿主机模式启动失败：${KEYCHAIN_OAUTH_CONFLICT_NOTICE}`,
+            error: `agent_profile_unavailable: ${KEYCHAIN_OAUTH_CONFLICT_NOTICE}`,
+          };
+        }
         return hostModeSetupError(
           '无法安全同步 macOS Keychain OAuth 凭据，已阻止启动',
         );
@@ -4957,36 +4985,27 @@ export async function runHostAgent(
         );
       }
 
-      // Auto-rebuild if dist is stale (src newer than dist)
+      // Auto-rebuild if dist is stale. 异步编译，不阻塞事件循环；见 agent-runner-build.ts。
+      let distStale = false;
       try {
-        const distMtime = fs.statSync(agentRunnerDist).mtimeMs;
-        const srcDir = path.join(agentRunnerRoot, 'src');
-        const srcFiles = fs.readdirSync(srcDir);
-        const newestSrc = Math.max(
-          ...srcFiles.map((f) => fs.statSync(path.join(srcDir, f)).mtimeMs),
-        );
-        if (newestSrc > distMtime) {
-          logger.info(
-            { group: group.name },
-            'agent-runner dist 已过期，自动重新编译...',
-          );
-          try {
-            const { execSync } = await import('child_process');
-            execSync('npm run build', {
-              cwd: agentRunnerRoot,
-              stdio: 'pipe',
-              timeout: 30_000,
-            });
-            logger.info({ group: group.name }, 'agent-runner 自动编译完成');
-          } catch (buildErr) {
-            logger.warn(
-              { group: group.name, err: buildErr },
-              `agent-runner 自动编译失败，使用旧版 dist。手动执行：${setupBuildHint}`,
-            );
-          }
-        }
+        distStale = isAgentRunnerDistStale(agentRunnerRoot);
       } catch {
         // Best effort, don't block execution
+      }
+      if (distStale) {
+        logger.info(
+          { group: group.name },
+          'agent-runner dist 已过期，自动重新编译...',
+        );
+        try {
+          await buildAgentRunner(agentRunnerRoot);
+          logger.info({ group: group.name }, 'agent-runner 自动编译完成');
+        } catch (buildErr) {
+          logger.warn(
+            { group: group.name, err: buildErr },
+            `agent-runner 自动编译失败，使用旧版 dist。手动执行：${setupBuildHint}`,
+          );
+        }
       }
       runnerEntrypoint = agentRunnerDist;
     }

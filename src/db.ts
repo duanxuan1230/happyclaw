@@ -147,6 +147,7 @@ import {
   subagentIdentity,
 } from './agent-subagents.js';
 import { keyPrefixRange } from './sql-key-prefix.js';
+import { ensureColumn as ensureColumnIn } from './sqlite-columns.js';
 import {
   clearAgentSessionHistoryReinjections,
   clearFolderRuntimeState,
@@ -366,22 +367,12 @@ interface StoredMessageMeta {
   automationRunId?: string | null;
 }
 
-function hasColumn(tableName: string, columnName: string): boolean {
-  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
-    name: string;
-  }>;
-  return columns.some((column) => column.name === columnName);
-}
-
 function ensureColumn(
   tableName: string,
   columnName: string,
   sqlTypeWithDefault: string,
 ): void {
-  if (hasColumn(tableName, columnName)) return;
-  db.exec(
-    `ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${sqlTypeWithDefault}`,
-  );
+  ensureColumnIn(db, tableName, columnName, sqlTypeWithDefault);
 }
 
 function assertSchema(
@@ -430,7 +421,9 @@ function tableExists(tableName: string): boolean {
  * The sequence lives in a separate table so upgrading an existing installation
  * never rebuilds the large messages table. The mapping intentionally survives
  * message deletion and INSERT OR REPLACE: re-observing the same provider
- * message remains idempotent and cannot jump past a committed cursor.
+ * message remains idempotent and cannot jump past a committed cursor. A
+ * reply replaced in place is moved explicitly (`storeMessageDirect`'s
+ * `resequenceReplacedReply`).
  */
 function ensureMessageIngestSequenceSchema(backfill: boolean): void {
   db.transaction(() => {
@@ -3368,6 +3361,14 @@ export function storeMessageDirect(
     sourceJid?: string;
     channelContext?: ChannelTurnContext;
     meta?: StoredMessageMeta;
+    /**
+     * A reply that may replace one already stored under the same id (a held
+     * reply's checkpoint upgraded in place) moves to the chat's ingest tail
+     * when it does, in the same transaction, so a Web reader whose
+     * `afterSequence` cursor passed the earlier text reads the new one.
+     * Ignored for inputs: an input's sequence is its processing position.
+     */
+    resequenceReplacedReply?: boolean;
   },
 ): string {
   const { attachments, tokenUsage, sourceJid, channelContext, meta } =
@@ -3385,33 +3386,50 @@ export function storeMessageDirect(
           | undefined)
       : undefined;
   const effectiveMsgId = existingFinalRow?.id || msgId;
-  stmts().storeMessageInsert.run(
-    effectiveMsgId,
-    chatJid,
-    sourceJid ?? chatJid,
-    sender,
-    senderName,
-    toUtf8String(content, 'messages.content'),
-    timestamp,
-    isFromMe ? 1 : 0,
-    attachments ?? null,
-    tokenUsage ?? null,
-    channelContext ? JSON.stringify(channelContext) : null,
-    meta?.turnId ?? null,
-    meta?.sessionId ?? null,
-    meta?.sdkMessageUuid ?? null,
-    meta?.sourceKind ?? null,
-    meta?.finalizationReason ?? null,
-    meta?.taskId ?? null,
-    meta?.deliveryMode ?? null,
-    meta?.deliveryStatus ?? null,
-    meta?.deliveryRunId ?? null,
-    meta?.deliveryPriority ?? 0,
-    meta?.deliveryUpdatedAt ?? null,
-    meta?.automationRunId ?? null,
-    effectiveMsgId,
-    chatJid,
-  );
+  const insert = () =>
+    stmts().storeMessageInsert.run(
+      effectiveMsgId,
+      chatJid,
+      sourceJid ?? chatJid,
+      sender,
+      senderName,
+      toUtf8String(content, 'messages.content'),
+      timestamp,
+      isFromMe ? 1 : 0,
+      attachments ?? null,
+      tokenUsage ?? null,
+      channelContext ? JSON.stringify(channelContext) : null,
+      meta?.turnId ?? null,
+      meta?.sessionId ?? null,
+      meta?.sdkMessageUuid ?? null,
+      meta?.sourceKind ?? null,
+      meta?.finalizationReason ?? null,
+      meta?.taskId ?? null,
+      meta?.deliveryMode ?? null,
+      meta?.deliveryStatus ?? null,
+      meta?.deliveryRunId ?? null,
+      meta?.deliveryPriority ?? 0,
+      meta?.deliveryUpdatedAt ?? null,
+      meta?.automationRunId ?? null,
+      effectiveMsgId,
+      chatJid,
+    );
+  if (!(opts?.resequenceReplacedReply && isFromMe)) {
+    insert();
+    return effectiveMsgId;
+  }
+  db.transaction(() => {
+    // The sequence outlives the row it was given to; one that exists means
+    // this write replaces what a reader may already hold.
+    const replaces =
+      prepareCached(`SELECT 1 FROM message_ingest_sequences
+         WHERE chat_jid = ? AND message_id = ?`).get(
+        chatJid,
+        effectiveMsgId,
+      ) !== undefined;
+    insert();
+    if (replaces) moveMessagesToIngestTail(chatJid, [effectiveMsgId]);
+  })();
   return effectiveMsgId;
 }
 
@@ -3830,7 +3848,7 @@ export function getQueuedFollowUpChatJids(): string[] {
 export function prioritizeQueuedFollowUp(
   chatJid: string,
   messageId: string,
-  runId: string,
+  runId: string | null,
 ): QueuedFollowUp | null {
   const select = db.prepare(
     `${FOLLOW_UP_SELECT}
@@ -4205,8 +4223,8 @@ export function cancelQueuedFollowUpsAtCutoff(
 
 /**
  * Give stored messages new ingest sequences after every existing one in
- * their chat, so a cursor that passed them while they waited in the queue
- * reads them again once they are released.
+ * their chat, so a cursor that passed them reads them again: inputs that
+ * waited in the queue once they are released, and a reply replaced in place.
  */
 export function moveMessagesToIngestTail(
   chatJid: string,
@@ -5271,70 +5289,8 @@ function isolateLegacyDirectWorkspaceMain(
   return true;
 }
 
-/**
- * Force a new conversation-history isolation generation for a workspace main
- * lifecycle. Unlike `isolateLegacyDirectWorkspaceMain`, this overwrites an
- * existing marker and re-fences every current main-history row, including
- * post-marker leaks. Used by the one-time leftover-DM repair tool — not by
- * schema migrations.
- */
-export function resetWorkspaceMainIsolationGeneration(
-  workspaceJid: string,
-  groupFolder: string,
-  isolationStartedAt = new Date().toISOString(),
-): string {
-  prepareCached(
-    'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-  ).run(
-    `${CONVERSATION_HISTORY_ISOLATION_PREFIX}${workspaceJid}`,
-    isolationStartedAt,
-  );
-  prepareCached(
-    'UPDATE messages SET history_recovery_allowed = 0 WHERE chat_jid = ?',
-  ).run(workspaceJid);
-  prepareCached(
-    "DELETE FROM sessions WHERE group_folder = ? AND agent_id = ''",
-  ).run(groupFolder);
-  prepareCached(
-    "DELETE FROM workspace_runtime_sessions WHERE group_folder = ? AND runtime_agent_id = ''",
-  ).run(groupFolder);
-  prepareCached('DELETE FROM router_state WHERE key = ?').run(
-    sessionChannelOwnerKey(groupFolder, null),
-  );
-  return isolationStartedAt;
-}
-
 export function runImmediateTransaction<T>(fn: () => T): T {
   return db.transaction(fn).immediate();
-}
-
-/** Distinct inbound sources still eligible for model-context recovery. */
-export function listRecoverableInboundSourceJids(chatJid: string): string[] {
-  return (
-    prepareCached(`SELECT DISTINCT source_jid FROM messages
-         WHERE chat_jid = ? AND is_from_me = 0 AND history_recovery_allowed = 1
-           AND source_jid IS NOT NULL`).all(chatJid) as Array<{
-      source_jid: string;
-    }>
-  ).map((row) => row.source_jid);
-}
-
-/** Recoverable inbound rows whose source is one of the given JIDs. */
-export function countRecoverableInboundMessagesFromSources(
-  chatJid: string,
-  sourceJids: readonly string[],
-): number {
-  const unique = [...new Set(sourceJids.filter(Boolean))];
-  if (unique.length === 0) return 0;
-  const placeholders = unique.map(() => '?').join(', ');
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS n FROM messages
-       WHERE chat_jid = ? AND is_from_me = 0 AND history_recovery_allowed = 1
-         AND source_jid IN (${placeholders})`,
-    )
-    .get(chatJid, ...unique) as { n: number };
-  return Number(row.n);
 }
 
 /** The first native transport that owns a logical warm Session. */
@@ -5827,6 +5783,39 @@ export function getLastAgentMessageIdForTurn(
        ORDER BY m.timestamp DESC, COALESCE(seq.sequence, 0) DESC
        LIMIT 1`).get(chatJid, turnId) as { id: string } | undefined;
   return row?.id;
+}
+
+/**
+ * Batched version of `getLastAgentMessageIdForTurn`: resolves the newest
+ * agent-authored message ID for every requested turn of one chat in a single
+ * indexed SQL query, eliminating N+1 queries on message page loads.
+ */
+export function getLastAgentMessageIdsForTurns(
+  chatJid: string,
+  turnIds: readonly string[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!isDatabaseInitialized() || turnIds.length === 0) return result;
+  const rows = prepareCached(`SELECT j.value AS turn_id,
+       (SELECT m.id
+        FROM messages m
+        LEFT JOIN message_ingest_sequences seq
+          ON seq.chat_jid = m.chat_jid AND seq.message_id = m.id
+        WHERE m.chat_jid = ? AND m.turn_id = j.value
+          AND m.is_from_me = 1
+          AND m.sender NOT LIKE '\\_\\_%' ESCAPE '\\'
+        ORDER BY m.timestamp DESC, COALESCE(seq.sequence, 0) DESC
+        LIMIT 1) AS message_id
+       FROM json_each(?) j`).all(chatJid, JSON.stringify(turnIds)) as Array<{
+    turn_id: string;
+    message_id: string | null;
+  }>;
+  for (const row of rows) {
+    if (row.message_id) {
+      result.set(row.turn_id, row.message_id);
+    }
+  }
+  return result;
 }
 
 /** Persisted session namespaces currently bound to one Provider account. */
@@ -11070,9 +11059,19 @@ export function updateUserFields(id: string, updates: UserFieldUpdates): void {
   values.push(new Date().toISOString());
   values.push(id);
 
-  db.prepare(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`).run(
-    ...values,
+  const update = db.prepare(
+    `UPDATE users SET ${fields.join(', ')} WHERE id = ?`,
   );
+  if (updates.status !== 'deleted') {
+    update.run(...values);
+    return;
+  }
+  // Marking a user deleted ends their logins like deleteUser() does, so a
+  // restored account comes back without the old passkeys, TOTP and codes.
+  db.transaction(() => {
+    update.run(...values);
+    deleteLoginStateForUser(id);
+  })();
 }
 
 /**
@@ -11102,12 +11101,17 @@ export function updateUserFieldsAndForceRuntimesToHost(
     .immediate();
 }
 
+/** Sessions, Web Push subscriptions and every login factor of a user. */
+function deleteLoginStateForUser(userId: string): void {
+  prepareCached('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  deleteWebPushSubscriptionsForUser(userId);
+  deleteAuthFactorsForUser(userId);
+}
+
 export function deleteUser(id: string): void {
   const now = new Date().toISOString();
   const tx = db.transaction((userId: string) => {
-    prepareCached('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
-    deleteWebPushSubscriptionsForUser(userId);
-    deleteAuthFactorsForUser(userId);
+    deleteLoginStateForUser(userId);
     prepareCached(`UPDATE users
        SET status = 'deleted', deleted_at = ?, disable_reason = COALESCE(disable_reason, 'deleted_by_admin'), updated_at = ?
        WHERE id = ?`).run(now, now, userId);

@@ -190,6 +190,130 @@ describe('deleting a session', () => {
   });
 });
 
+describe('a workspace whose sessions the server has not listed', () => {
+  const OTHER = 'web:other';
+  const status = (id: string, resultSummary?: string) =>
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        OTHER,
+        id,
+        'running',
+        id,
+        '',
+        resultSummary,
+        'conversation',
+      );
+
+  it('keeps no list made up from status updates, so the first load still asks the server', async () => {
+    status('s9');
+    status('s8', '__removed__');
+    expect(useChatStore.getState().agents[OTHER]).toBeUndefined();
+
+    apiGetMock.mockResolvedValueOnce({
+      agents: [session('s7'), session('s8'), session('s9')],
+    });
+    await useChatStore.getState().loadAgents(OTHER);
+    expect(apiGetMock).toHaveBeenCalledWith('/api/groups/web%3Aother/agents');
+    expect(useChatStore.getState().agents[OTHER].map((s) => s.id)).toEqual([
+      's7',
+      's8',
+      's9',
+    ]);
+    // Listed, it follows the updates.
+    status('s9');
+    expect(
+      useChatStore.getState().agents[OTHER].find((s) => s.id === 's9')?.status,
+    ).toBe('running');
+    status('s8', '__removed__');
+    expect(useChatStore.getState().agents[OTHER].map((s) => s.id)).toEqual([
+      's7',
+      's9',
+    ]);
+  });
+
+  it('keeps a title being generated across a reload until the title is written', async () => {
+    apiGetMock.mockResolvedValueOnce({ agents: [session('s7')] });
+    await useChatStore.getState().loadAgents(OTHER);
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        OTHER,
+        's7',
+        'running',
+        session('s7').name,
+        '',
+        undefined,
+        'conversation',
+        true,
+      );
+
+    apiGetMock.mockResolvedValueOnce({ agents: [session('s7')] });
+    await useChatStore.getState().loadAgents(OTHER, { force: true });
+    expect(useChatStore.getState().agents[OTHER][0].title_generating).toBe(
+      true,
+    );
+
+    apiGetMock.mockResolvedValueOnce({
+      agents: [session('s7', { name: '整理周报' })],
+    });
+    await useChatStore.getState().loadAgents(OTHER, { force: true });
+    expect(
+      useChatStore.getState().agents[OTHER][0].title_generating,
+    ).toBeUndefined();
+  });
+
+  it('keeps no list made up from a session created, renamed or pinned there', async () => {
+    apiPostMock.mockResolvedValueOnce({ session: session('s9') });
+    apiPatchMock.mockResolvedValue({ success: true, pinned_at: null });
+    expect(
+      (await useChatStore.getState().createConversation(OTHER, ''))?.id,
+    ).toBe('s9');
+    await useChatStore.getState().renameConversation(OTHER, 's9', '新名字');
+    await useChatStore.getState().pinSession(OTHER, 's9', true);
+    expect(useChatStore.getState().agents[OTHER]).toBeUndefined();
+
+    // A listed workspace takes the new session in.
+    apiPostMock.mockResolvedValueOnce({ session: session('s3') });
+    await useChatStore.getState().createConversation(JID, '');
+    expect(useChatStore.getState().agents[JID].map((s) => s.id)).toEqual([
+      's1',
+      's2',
+      's3',
+    ]);
+  });
+});
+
+describe('a /sw task announced while the page is open', () => {
+  it('keeps the session that started it, whose transcript streams it', () => {
+    const origin = `${JID}#agent:s1`;
+    useChatStore
+      .getState()
+      .handleAgentStatus(
+        JID,
+        'task',
+        'idle',
+        '⚡ 并行任务',
+        '',
+        undefined,
+        'spawn',
+        undefined,
+        undefined,
+        origin,
+      );
+    useChatStore
+      .getState()
+      .handleAgentStatus(JID, 'task', 'running', '⚡ 并行任务', '');
+    expect(
+      useChatStore.getState().agents[JID].find((a) => a.id === 'task'),
+    ).toMatchObject({
+      kind: 'spawn',
+      status: 'running',
+      spawned_from_jid: origin,
+    });
+  });
+});
+
 describe('every conversation is a session', () => {
   it('ignores a message or stream event that names no session', () => {
     const before = useChatStore.getState();
@@ -261,6 +385,80 @@ describe('every conversation is a session', () => {
       delivery_status: 'queued',
     });
     expect(useChatStore.getState().agentWaiting.s1).toBe(true);
+  });
+});
+
+describe('a held reply replaced while its frame was lost', () => {
+  // The server moves a reply it replaces in place behind every sequence the
+  // page has read, so the catch-up after a reconnect or a return to the tab
+  // (`afterSequence`) brings the new text under the same id.
+  const held = {
+    ...reply('held', 's1'),
+    content: '开始跑 CI。\n\n> ⏳ 1 个后台任务运行中，完成后将继续汇总',
+    ingest_sequence: 11,
+  };
+  const followUp = {
+    id: 'follow-up',
+    chat_jid: `${JID}#agent:s1`,
+    sender: 'u1',
+    sender_name: '主人',
+    content: '进度？',
+    timestamp: '2026-01-01T00:02:00.000Z',
+    is_from_me: false,
+    ingest_sequence: 12,
+  };
+  const summary = {
+    ...held,
+    content: 'CI 通过：12/12。',
+    timestamp: '2026-01-01T00:05:00.000Z',
+    ingest_sequence: 13,
+  };
+  const shown = () =>
+    useChatStore
+      .getState()
+      .agentMessages.s1?.map((message) => [message.id, message.content]);
+
+  it('the catch-up read replaces the same bubble, in time order', async () => {
+    useChatStore.setState({ agentMessages: { s1: [held, followUp] } });
+    apiGetMock.mockResolvedValueOnce({ messages: [summary] });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(apiGetMock.mock.calls[0][0]).toContain('afterSequence=12');
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+
+    // Read again (a replayed write moved it once more): still one bubble.
+    apiGetMock.mockResolvedValueOnce({
+      messages: [{ ...summary, ingest_sequence: 14 }],
+    });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(apiGetMock.mock.calls[1][0]).toContain('afterSequence=13');
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+  });
+
+  it('a page that got the frame reads the moved row once more as the same bubble', async () => {
+    useChatStore.setState({ agentMessages: { s1: [held, followUp] } });
+    useChatStore.getState().handleWsNewMessage(JID, summary, 's1');
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
+    // The frame's row keeps the sequence the page knew it by.
+    apiGetMock.mockResolvedValueOnce({ messages: [summary] });
+    await useChatStore.getState().refreshAgentMessages(JID, 's1');
+    expect(apiGetMock.mock.calls[0][0]).toContain('afterSequence=12');
+    expect(
+      useChatStore.getState().agentMessages.s1?.find((m) => m.id === 'held')
+        ?.ingest_sequence,
+    ).toBe(13);
+    expect(shown()).toEqual([
+      ['follow-up', '进度？'],
+      ['held', 'CI 通过：12/12。'],
+    ]);
   });
 });
 

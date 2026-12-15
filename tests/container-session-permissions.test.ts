@@ -1224,6 +1224,116 @@ describe.skipIf(!integrationImageAvailable)(
       ).toBe('660:660:stopped');
     }, 20_000);
 
+    test('watcher heartbeats startup progress and scans a settled tree once', () => {
+      expect(
+        runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            mkdir -p /workspace/group/bulk
+            for i in $(seq 1 3000); do : > /workspace/group/bulk/f$i; done
+            chmod 0600 /workspace/group/bulk/f*
+            node /app/session-permissions-watcher.mjs --once
+            node /app/session-permissions-watcher.mjs &
+            watcher_pid=$!
+            for attempt in $(seq 1 1000); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            read -r progress </run/happyclaw-session-watcher.progress
+            mode=$(stat -c %a /workspace/group/bulk/f3000)
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            # One pass over ~3000 entries reports 2 heartbeats; a second
+            # startup pass would push the counter past 4096.
+            printf '%s:%s' "$mode" "$([ "$progress" -ge 2048 ] && [ "$progress" -lt 4096 ] && echo single || echo "bad-$progress")"
+          `),
+      ).toBe('660:single');
+    }, 30_000);
+
+    test('a cold startup scan loses no entry or directory created while it runs', ({
+      skip,
+    }) => {
+      const result = runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            # The marks below are sized for the default queue: a larger one
+            # does not overflow where this test expects it to.
+            if [ "$(cat /proc/sys/fs/inotify/max_queued_events)" -gt 16384 ]; then
+              printf large-queue
+              exit 0
+            fi
+            node -e "const fs=require('fs'); for(let d=0;d<600;d++){fs.mkdirSync('/workspace/group/d'+d); for(let f=0;f<100;f++) fs.writeFileSync('/workspace/group/d'+d+'/f'+f,'',{mode:0o600})}"
+            node /app/session-permissions-watcher.mjs &
+            watcher_pid=$!
+            wait_for_progress() {
+              local progress attempt
+              for attempt in $(seq 1 12000); do
+                progress=
+                read -r progress 2>/dev/null </run/happyclaw-session-watcher.progress || true
+                [ -n "$progress" ] && [ "$progress" -ge "$1" ] && break
+                [ -e /run/happyclaw-session-watcher.ready ] && break
+                # errexit is off inside a command substitution.
+                kill -0 "$watcher_pid" 2>/dev/null || break
+                sleep 0.005
+              done
+              [ -e /run/happyclaw-session-watcher.ready ] && echo after-ready || echo during-scan
+            }
+            # .claude is scanned before group. By 20480 entries the first scan
+            # has raised more events than the default queue (16384) holds, so
+            # these two creations are dropped by the kernel. The directory
+            # already has its final owner and mode: no later repair touches it,
+            # and only a fresh registration starts watching it.
+            first=$(wait_for_progress 20480)
+            install -m 0600 /dev/null /home/node/.claude/late.jsonl
+            install -d -o 0 -g "$(id -g node)" -m 2770 /home/node/.claude/late-dir
+            # 81920 is a third of the way into the second scan, past .claude.
+            second=$(wait_for_progress 81920)
+            install -m 0600 /dev/null /home/node/.claude/later.jsonl
+            for attempt in $(seq 1 3000); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            # A dropped event leaves this file to the periodic rescan 30 s
+            # later. Look before anything else touches the tree: a later
+            # event in the same root can repair it by accident.
+            for attempt in $(seq 1 150); do
+              [ "$(stat -c %a /home/node/.claude/later.jsonl)" = 660 ] && break
+              sleep 0.02
+            done
+            modes="$(stat -c %a /home/node/.claude/late.jsonl):$(stat -c %a /home/node/.claude/later.jsonl)"
+            # Long after any repair scan, so only a watch on late-dir can
+            # report the new file.
+            sleep 2
+            install -m 0600 /dev/null /home/node/.claude/late-dir/inside.jsonl
+            for attempt in $(seq 1 250); do
+              [ "$(stat -c %a /home/node/.claude/late-dir/inside.jsonl)" = 660 ] && break
+              sleep 0.02
+            done
+            modes="$modes:$(stat -c %a /home/node/.claude/late-dir/inside.jsonl)"
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            printf '%s:%s:%s' "$first" "$second" "$modes"
+          `);
+      skip(
+        result === 'large-queue',
+        'fs.inotify.max_queued_events is above the default 16384',
+      );
+      expect(result).toBe('during-scan:during-scan:660:660:660');
+    }, 120_000);
+
+    test('the readiness wait writes nothing to stderr before the first heartbeat', () => {
+      expect(
+        runHelper(`
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            HAPPYCLAW_HOST_IDENTITY_MODE=rootless
+            happyclaw_configure_node_identity
+            happyclaw_start_session_permission_watcher 2>/tmp/readiness-stderr
+            happyclaw_stop_session_permission_watcher
+            printf 'stderr:%s' "$(cat /tmp/readiness-stderr)"
+          `),
+      ).toBe('stderr:');
+    });
+
     test('normalizes a 10000-file session in bounded startup time', () => {
       const elapsed = Number(
         runHelper(`
@@ -1237,6 +1347,98 @@ describe.skipIf(!integrationImageAvailable)(
       );
       expect(elapsed).toBeGreaterThan(0);
       expect(elapsed).toBeLessThan(10_000);
+    }, 30_000);
+
+    test('watcher stops calling fchown on mounts where fchown is a no-op while still repairing modes', () => {
+      const group = fs.mkdtempSync(path.join(testRoot, 'noop-group-'));
+      const extra = fs.mkdtempSync(path.join(testRoot, 'native-extra-'));
+      expect(
+        runHelper(
+          `
+            mkdir -p /home/node/.claude /workspace/{group,ipc,extra}
+            chmod 0700 /home/node/.claude /workspace/group /workspace/ipc /workspace/extra
+            chown node:node /home/node/.claude /workspace/ipc /workspace/extra
+            test "$(stat -c %d /workspace/group)" = "$(stat -c %d /workspace/extra)"
+            mkdir -p /workspace/group/bulk
+            chmod 0700 /workspace/group/bulk
+            node -e "const fs=require('fs'); for(let i=0;i<600;i++) fs.writeFileSync('/workspace/group/bulk/f'+i,'',{mode:0o600})"
+            cat >/tmp/run-noop-chown.mjs <<'EOF'
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const counts = { chown: 0, chmod: 0 };
+const { fchownSync, fchmodSync } = fs;
+const entryPath = (fd) => fs.readlinkSync('/proc/self/fd/' + fd);
+const isNoopMount = (entry) => entry === '/workspace/group' || entry.startsWith('/workspace/group/');
+let partialChange = false;
+fs.fchownSync = (fd, uid, gid) => {
+  const entry = entryPath(fd);
+  if (isNoopMount(entry)) {
+    counts.chown += 1;
+    // Emit IN_ATTRIB while retaining both the original mode and owner.
+    return fchmodSync(fd, fs.fstatSync(fd).mode & 0o7777);
+  }
+  if (entry === '/workspace/extra/partial' && !partialChange) {
+    partialChange = true;
+    return fchownSync(fd, uid, -1);
+  }
+  return fchownSync(fd, uid, gid);
+};
+fs.fchmodSync = (fd, mode) => {
+  if (isNoopMount(entryPath(fd))) counts.chmod += 1;
+  return fchmodSync(fd, mode);
+};
+syncBuiltinESMExports();
+const writeCounts = () => {
+  fs.writeFileSync('/tmp/noop-counts.tmp', JSON.stringify(counts));
+  fs.renameSync('/tmp/noop-counts.tmp', '/tmp/noop-counts.json');
+};
+const timer = setInterval(writeCounts, 50);
+timer.unref();
+process.on('exit', writeCounts);
+process.argv.push('--watch-node-owned-mounts');
+await import('/app/session-permissions-watcher.mjs');
+EOF
+            node /tmp/run-noop-chown.mjs &
+            watcher_pid=$!
+            for attempt in $(seq 1 500); do
+              [ -e /run/happyclaw-session-watcher.ready ] && break
+              kill -0 "$watcher_pid"
+              sleep 0.02
+            done
+            sleep 0.3
+            before=$(cat /tmp/noop-counts.json)
+            install -o 0 -g 0 -m 0644 /dev/null /workspace/extra/partial
+            kill -STOP "$watcher_pid"
+            chmod 0644 /workspace/group/bulk/f*
+            kill -CONT "$watcher_pid"
+            expected_native="$(id -u node):$(id -g node):600"
+            for attempt in $(seq 1 200); do
+              [ -z "$(find /workspace/group/bulk -type f ! -perm 0600 -print -quit)" ] &&
+                [ "$(stat -c '%u:%g:%a' /workspace/extra/partial)" = "$expected_native" ] && break
+              sleep 0.02
+            done
+            sleep 0.3
+            native=$(stat -c '%u:%g:%a' /workspace/extra/partial)
+            test -z "$(find /workspace/group/bulk -type f ! -perm 0600 -print -quit)"
+            after=$(cat /tmp/noop-counts.json)
+            kill "$watcher_pid"
+            wait "$watcher_pid"
+            node -e "
+              const b = JSON.parse(process.argv[1]);
+              const a = JSON.parse(process.argv[2]);
+              const validCounts = b.chown === 1 && b.chmod === 0 && a.chown === b.chown && a.chmod === 600;
+              const validOwner = process.argv[3] === process.argv[4];
+              process.stdout.write(validCounts && validOwner ? 'ok' : 'bad: ' + process.argv.slice(1).join(' '));
+            " "$before" "$after" "$native" "$expected_native"
+          `,
+          [
+            '-v',
+            `${group}:/workspace/group`,
+            '-v',
+            `${extra}:/workspace/extra`,
+          ],
+        ),
+      ).toBe('ok');
     }, 30_000);
   },
 );

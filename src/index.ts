@@ -103,7 +103,11 @@ import {
 } from './channel-delivery-failure.js';
 import { setImDownloadRootResolver } from './im-downloader.js';
 import { escapeFeishuPanelInline } from './feishu-cards/sections.js';
-import { isCancelledInput, resolveFollowUpMode } from './follow-up-policy.js';
+import {
+  inQueueOrder,
+  isCancelledInput,
+  resolveFollowUpMode,
+} from './follow-up-policy.js';
 import {
   discardStartupTypedIpcDeliveries,
   isIpcInputPayloadFilename,
@@ -419,6 +423,7 @@ import {
   OWNER_REQUIRED_IM_COMMANDS,
   TRUSTED_OWNER_GROUP_IM_COMMAND_REJECTION,
   type BoundChatTarget,
+  type ImOwnerCheckOptions,
   type WorkspaceInfo,
 } from './im-command-utils.js';
 import { runModelCommand } from './im-model-command.js';
@@ -741,16 +746,22 @@ import {
 } from './message-prompt.js';
 export { escapeXml } from './message-prompt.js';
 
-/** The agent's view of a batch: an automation input carries its run context. */
+/**
+ * The agent's view of a batch: an automation input carries its run context,
+ * and inputs released from the durable queue together keep its order.
+ */
 export function formatMessages(
   ...[messages, options]: Parameters<typeof formatPromptMessages>
 ): string {
   // Team inputs carry their header (candidate, assignment, follow-up, report)
   // as a hidden item the formatter frames the escaped body with.
-  return formatPromptMessages(withAutomationRunContext(messages), {
-    ...options,
-    frameOf: teamInputFrameOf,
-  });
+  return formatPromptMessages(
+    withAutomationRunContext(inQueueOrder(messages)),
+    {
+      ...options,
+      frameOf: teamInputFrameOf,
+    },
+  );
 }
 
 /**
@@ -1257,22 +1268,17 @@ function hasEarlierPendingMessage(
   ) {
     return true;
   }
-  if (typeof listQueuedFollowUps === 'function') {
-    const queuedPending = listQueuedFollowUps(jid).filter((item) =>
-      isCursorAfter(
-        {
-          timestamp: item.timestamp,
-          id: item.id,
-          sequence: item.ingest_sequence,
-        },
-        sinceCursor,
-      ),
-    );
-    if (hasEarlierCursorMessage(queuedPending, resolvedCandidate)) {
-      return true;
-    }
-  }
-  return false;
+  const queuedPending = listQueuedFollowUps(jid).filter((item) =>
+    isCursorAfter(
+      {
+        timestamp: item.timestamp,
+        id: item.id,
+        sequence: item.ingest_sequence,
+      },
+      sinceCursor,
+    ),
+  );
+  return hasEarlierCursorMessage(queuedPending, resolvedCandidate);
 }
 
 function createIpcDeliveryTarget(
@@ -1352,25 +1358,44 @@ function completeOutOfBandMessage(jid: string, candidate: MessageCursor): void {
   }
 }
 
+/** Complete stored inputs (rows carrying their own `ingest_sequence`) out of
+ * band, in ingest order. A cursor names its position `sequence` instead, so
+ * this signature refuses one; pass cursors to completeOutOfBandCursors. */
 function completeOutOfBandMessages(
   jid: string,
-  messages: Array<{ timestamp: string; id: string; ingest_sequence?: number }>,
+  messages: ReadonlyArray<{
+    timestamp: string;
+    id: string;
+    ingest_sequence?: number;
+    sequence?: never;
+  }>,
 ): void {
-  const ordered = [...messages].sort((a, b) => {
-    if (a.ingest_sequence !== undefined && b.ingest_sequence !== undefined) {
-      return a.ingest_sequence - b.ingest_sequence;
+  completeOutOfBandCursors(
+    jid,
+    messages.map((message) => ({
+      timestamp: message.timestamp,
+      id: message.id,
+      sequence: message.ingest_sequence,
+    })),
+  );
+}
+
+/** Complete cursors out of band, in ingest order. A stored row names its
+ * position `ingest_sequence` instead, so this signature refuses one; pass rows
+ * to completeOutOfBandMessages. */
+function completeOutOfBandCursors(
+  jid: string,
+  cursors: ReadonlyArray<MessageCursor & { ingest_sequence?: never }>,
+): void {
+  const ordered = [...cursors].sort((a, b) => {
+    if (a.sequence !== undefined && b.sequence !== undefined) {
+      return a.sequence - b.sequence;
     }
     return a.timestamp === b.timestamp
       ? a.id.localeCompare(b.id)
       : a.timestamp.localeCompare(b.timestamp);
   });
-  for (const message of ordered) {
-    completeOutOfBandMessage(jid, {
-      timestamp: message.timestamp,
-      id: message.id,
-      sequence: message.ingest_sequence,
-    });
-  }
+  for (const cursor of ordered) completeOutOfBandMessage(jid, cursor);
 }
 
 function flushDeferredOutOfBandMessages(jid: string): void {
@@ -2130,15 +2155,14 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
     );
     const completeFollowUpReplyCursor = (item: QueuedFollowUp): void => {
       remainingReplyIds.delete(item.id);
-      const rawCursor: MessageCursor = {
-        timestamp: item.timestamp,
-        id: item.id,
-        sequence: item.ingest_sequence,
-      };
-      const resolvedCursor =
-        typeof resolveMessageCursorSequence === 'function'
-          ? resolveMessageCursorSequence(rawCursor, item.chat_jid)
-          : rawCursor;
+      const resolvedCursor = resolveMessageCursorSequence(
+        {
+          timestamp: item.timestamp,
+          id: item.id,
+          sequence: item.ingest_sequence,
+        },
+        item.chat_jid,
+      );
       const pendingBatchSiblings = [
         ...prepared.messages,
         ...prepared.replies
@@ -2205,7 +2229,7 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
       // The active main/agent admission map now owns terminal cleanup.
       prePublishedIndicatorOwners = [];
       if (deferredFollowUpReplyCursors.length > 0) {
-        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+        completeOutOfBandCursors(chatJid, deferredFollowUpReplyCursors);
       }
     } else {
       void clearUntrackedBatchAckReactions(
@@ -2222,7 +2246,7 @@ async function dispatchNextQueuedFollowUp(chatJid: string): Promise<void> {
         !hasSurvivingAgentSibling &&
         deferredFollowUpReplyCursors.length > 0
       ) {
-        completeOutOfBandMessages(chatJid, deferredFollowUpReplyCursors);
+        completeOutOfBandCursors(chatJid, deferredFollowUpReplyCursors);
       }
       broadcastFollowUpUpdate(chatJid);
       queue.releaseQueryReservation(chatJid, reservedRunId, true);
@@ -2275,7 +2299,7 @@ function dispatchQueuedFollowUpFamily(completedChatJid: string): void {
 function promoteFollowUp(
   chatJid: string,
   messageId: string,
-  expectedRunId: string,
+  expectedRunId: string | null,
 ): FollowUpActionResult {
   // Resolve the run at click time. A queued card can outlive the run it was
   // created under; explicitly sending it now must behave like a fresh direct
@@ -2292,7 +2316,9 @@ function promoteFollowUp(
   broadcastFollowUpUpdate(chatJid);
   if (!activeRunId && endUsageLimitWait(chatJid, 'new_input')) {
     // Sending a parked input now ends its usage-limit wait early.
-    releaseQueuedFollowUpsToColdReader(chatJid);
+    releaseQueuedFollowUpsToColdReader(chatJid, {
+      enqueue: !queue.hasPendingInputTask(chatJid),
+    });
     return {
       ok: true,
       state: 'queued',
@@ -2302,6 +2328,14 @@ function promoteFollowUp(
   }
   if (!activeRunId) {
     dispatchQueuedFollowUpFamily(chatJid);
+    // No idle runner took it: none runs for the lane, or the one running is
+    // closing. A cold start reads it as its first turn: one already waiting
+    // (for a container slot, or behind the closing runner), else a new one.
+    if (getQueuedFollowUp(chatJid, messageId)?.delivery_status === 'queued') {
+      releaseQueuedFollowUpsToColdReader(chatJid, {
+        enqueue: !queue.hasPendingInputTask(chatJid),
+      });
+    }
     return {
       ok: true,
       state: 'queued',
@@ -5278,6 +5312,26 @@ function isVerifiedImWorkspaceOwner(
   );
 }
 
+/**
+ * How checkImOwnerCommand treats this sender in this chat: a direct chat, or a
+ * group sender the host verified as the workspace owner. Slash commands and
+ * runtime controls (/clear, /fresh) both gate through this, so the two keep
+ * one owner boundary.
+ */
+function imOwnerCheckOptions(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+  senderImId: string | undefined,
+  chatType?: string,
+): ImOwnerCheckOptions {
+  const isDirect = isDirectImConversation(chatJid, group, chatType);
+  return {
+    isDirect,
+    isVerifiedWorkspaceOwner:
+      !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId),
+  };
+}
+
 function checkGroupOwnerOnlyRead(
   cmd: string,
   chatJid: string,
@@ -5358,18 +5412,13 @@ async function handleCommand(
     );
   }
 
-  const isDirect = isDirectImConversation(
+  const ownerOptions = imOwnerCheckOptions(
     chatJid,
     group,
+    senderImId,
     messageMeta?.chatType,
   );
-  const isVerifiedWorkspaceOwner =
-    !isDirect && isVerifiedImWorkspaceOwner(chatJid, group, senderImId);
-
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, {
-    isDirect,
-    isVerifiedWorkspaceOwner,
-  });
+  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId, ownerOptions);
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -5379,7 +5428,7 @@ async function handleCommand(
     group,
     senderImId,
     messageMeta?.chatType,
-    isVerifiedWorkspaceOwner,
+    ownerOptions.isVerifiedWorkspaceOwner,
   );
   if (groupReadRejection) return groupReadRejection;
 
@@ -10053,12 +10102,7 @@ async function processTaskIpc(
           mutationOperation &&
           hostTurnKind === 'interactive' &&
           isWorkspaceMemoryOwnerTurn({
-            ownerUserId: actor.id,
-            workspaceFolder: sourceGroup,
-            homeFolder: getUserHomeGroup(actor.id)?.folder,
-            registration: (jid) =>
-              registeredGroups[jid] ?? getRegisteredGroup(jid),
-            ownerRegistrations: () => getGroupsByOwner(actor.id),
+            ...buildWorkspaceOwnerIdentityLookup(actor.id, sourceGroup),
             requireActiveOwnerTurn: (isOwnerInput) =>
               activeAgentBuilderTurns.requireExactActiveOwnerHumanTurn(
                 agentBuilderTurnScope(sourceGroup, ipcAgentId),
@@ -11332,7 +11376,7 @@ async function processAgentConversation(
   const deferredReplyCursors: MessageCursor[] = [];
   const flushDeferredReplyCursors = (): void => {
     if (deferredReplyCursors.length === 0) return;
-    completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
+    completeOutOfBandCursors(virtualChatJid, deferredReplyCursors.splice(0));
   };
   {
     const fallbackExpandCtx = buildExpandContext(
@@ -12235,6 +12279,7 @@ async function processAgentConversation(
             sourceKind: 'sdk_final',
             finalizationReason: reason,
           },
+          resequenceReplacedReply: true,
         },
       );
       if (tokenUsage)
@@ -12693,11 +12738,7 @@ async function processAgentConversation(
       return;
     }
     const admitted = admittedWarmAgentInputs.get(inputTurnId);
-    const canProject =
-      typeof publishesFrameworkAnswer === 'function'
-        ? publishesFrameworkAnswer(interactionMode)
-        : interactionMode !== 'proactive';
-    if (!canProject || !admitted?.imJid) {
+    if (!publishesFrameworkAnswer(interactionMode) || !admitted?.imJid) {
       // A warm Web (or non-projecting) input must never stream into a lingering
       // IM card left over from an earlier input on the same warm runner.
       if (inputTurnId !== lastProcessed.id && agentStreamingSession) {
@@ -12707,15 +12748,8 @@ async function processAgentConversation(
       }
       return;
     }
-    if (
-      typeof attemptedAgentProjectionInputs !== 'undefined' &&
-      attemptedAgentProjectionInputs.has(inputTurnId)
-    ) {
-      return;
-    }
-    if (typeof attemptedAgentProjectionInputs !== 'undefined') {
-      attemptedAgentProjectionInputs.add(inputTurnId);
-    }
+    if (attemptedAgentProjectionInputs.has(inputTurnId)) return;
+    attemptedAgentProjectionInputs.add(inputTurnId);
     const projectionJid = streamingSessionJidFor(admitted.imJid);
     const session = await createReplyStreamingSession(
       admitted.imJid,
@@ -12875,14 +12909,7 @@ async function processAgentConversation(
       sequence: lastProcessed.ingest_sequence,
     });
     flushAcknowledgedIpcForJid(virtualChatJid);
-    // Source-extracted test harnesses evaluate commitCursor without the
-    // enclosing processAgentConversation scope; keep this guard.
-    if (
-      typeof deferredReplyCursors !== 'undefined' &&
-      deferredReplyCursors.length > 0
-    ) {
-      completeOutOfBandMessages(virtualChatJid, deferredReplyCursors.splice(0));
-    }
+    flushDeferredReplyCursors();
     cursorCommittedInputTurns.add(inputTurnId);
   };
   // A deterministic failure (one a replay cannot fix): the input fails its
@@ -13999,7 +14026,8 @@ async function processAgentConversation(
         // ── 挂起序列 DB 合并：全渠道一条回复 ──
         // 序列内所有 turn 复用第一个 held turn 的消息 id 与 turnId，
         // INSERT OR REPLACE 覆盖同一行，正文为按时间序拼接的全量内容；
-        // Web 端按消息 id 原地替换气泡。
+        // Web 端按消息 id 原地替换气泡。覆盖时该行移到序号末尾，
+        // 漏收广播、按 afterSequence 补拉的页面也能读到新正文。
         const heldBaseForDb = heldAgentBaseText();
         const inHeldSeq = holdReason !== null || heldAgentDbMsgId !== null;
         const msgId = heldAgentDbMsgId ?? crypto.randomUUID();
@@ -14048,6 +14076,7 @@ async function processAgentConversation(
               sourceKind: output.sourceKind || 'sdk_final',
               finalizationReason: output.finalizationReason || 'completed',
             },
+            resequenceReplacedReply: true,
           },
         );
         if (tokenUsage)
@@ -17626,7 +17655,12 @@ function checkRuntimeControlOwner(
       'Auto-claimed DM owner on first runtime control command',
     );
   }
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  const ownerCheck = checkImOwnerCommand(
+    cmd,
+    group,
+    senderImId,
+    imOwnerCheckOptions(sourceJid, group, senderImId, chatType),
+  );
   return ownerCheck.ok ? null : `⚠️ ${ownerCheck.reason}`;
 }
 

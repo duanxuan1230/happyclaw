@@ -4086,7 +4086,6 @@ function toStoredHostIntegration(
   };
 }
 
-/** Stored values plus how the workspace root and deployment mode resolve. */
 function otherActiveUsersConflict(c: Context, users: OtherActiveUser[]) {
   return c.json(
     {
@@ -4098,6 +4097,7 @@ function otherActiveUsersConflict(c: Context, users: OtherActiveUser[]) {
   );
 }
 
+/** Stored values plus how the workspace root and deployment mode resolve. */
 function toHostIntegrationResponse(
   settings: ReturnType<typeof getSystemSettings>,
 ) {

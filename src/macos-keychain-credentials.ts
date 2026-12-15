@@ -19,6 +19,20 @@ import { logger } from './logger.js';
 const SECURITY_BIN = '/usr/bin/security';
 const SECURITY_TIMEOUT_MS = 10_000;
 const NOT_FOUND_MARKER = 'could not be found';
+/**
+ * Exact `security` results: exit status and the only stderr line
+ * (SecurityTool's sec_perror for errSecItemNotFound / errSecNoDefaultKeychain).
+ */
+const ITEM_NOT_FOUND = {
+  exitCode: 44,
+  stderr:
+    'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.',
+};
+const NO_DEFAULT_KEYCHAIN = {
+  exitCode: 1,
+  stderr:
+    'security: SecKeychainCopyDefault: A default keychain could not be found.',
+};
 const OWNERSHIP_SUFFIX = '.happyclaw-provider-owner';
 /**
  * `security -i` reads each command through a fixed 4096-byte line buffer.
@@ -43,6 +57,19 @@ interface KeychainOwnership {
   version: 1;
   providerId: string;
   credentialFingerprint: string | null;
+  /**
+   * The provider login (`claudeOAuthGrantId`) HappyClaw last accounted for in
+   * this item: the one the confirmed credential came from or, for a conflict
+   * found on a record written before logins were recorded here, the one the
+   * provider held then. Absent when unknown.
+   */
+  grantId?: string | null;
+}
+
+interface KeychainRead {
+  value: string | null;
+  /** `security` reported exactly "item not found", not just a similar error. */
+  confirmedMissing: boolean;
 }
 
 interface SecurityCommandRequest {
@@ -87,12 +114,33 @@ export interface ReconcileClaudeKeychainOptions {
   /** Workspace folder, used only to give operational log lines context. */
   folder?: string;
   previousOwner?: KeychainPreviousOwnerHarvest;
+  /**
+   * The provider login `claudeAiOauth` comes from: its
+   * `claudeOAuthGrantId`, new on every sign-in or pasted credential and kept
+   * through renewals; null for a credential stored before logins were
+   * tracked. Omit it when it is not known for this exact credential.
+   */
+  grantId?: string | null;
 }
 
 export class MacosKeychainCredentialError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MacosKeychainCredentialError';
+  }
+}
+
+/**
+ * The provider's credential and the Keychain item both changed since the last
+ * confirmed write, and nothing shows the provider was signed in again since:
+ * either one may hold the live token. A retry reads the same state again, so
+ * the user has to choose, by going back to the previous model or signing the
+ * connection in again.
+ */
+export class MacosKeychainCredentialConflictError extends MacosKeychainCredentialError {
+  constructor() {
+    super('Provider and Keychain OAuth credentials changed concurrently');
+    this.name = 'MacosKeychainCredentialConflictError';
   }
 }
 
@@ -104,6 +152,23 @@ class SecurityCommandError extends Error {
   ) {
     super(message);
   }
+}
+
+/**
+ * Whether a failed `security` run is exactly this result: its exit status and
+ * nothing on stderr but this one line. A timeout (no exit status), another
+ * message, or extra output does not match.
+ */
+function isExactSecurityFailure(
+  err: unknown,
+  expected: { exitCode: number; stderr: string },
+): boolean {
+  const failure = err as { exitCode?: unknown; stderr?: unknown } | null;
+  return (
+    failure?.exitCode === expected.exitCode &&
+    typeof failure.stderr === 'string' &&
+    failure.stderr.trim() === expected.stderr
+  );
 }
 
 /** Service name used by Claude Code for a non-default CLAUDE_CONFIG_DIR. */
@@ -375,7 +440,10 @@ function parseOwnership(json: string): KeychainOwnership {
     typeof value.providerId !== 'string' ||
     !value.providerId ||
     (value.credentialFingerprint !== null &&
-      typeof value.credentialFingerprint !== 'string')
+      typeof value.credentialFingerprint !== 'string') ||
+    (value.grantId !== undefined &&
+      value.grantId !== null &&
+      typeof value.grantId !== 'string')
   ) {
     throw new MacosKeychainCredentialError(
       'Keychain provider ownership payload is invalid',
@@ -415,7 +483,38 @@ export class MacosKeychainCredentialStore {
     }
   }
 
-  private async read(service: string): Promise<string | null> {
+  /**
+   * With HOME pointed somewhere without `Library/Keychains` (a scratch HOME in
+   * tests, a service account) there is no default Keychain, and creating an
+   * item makes macOS put up a modal "cannot find the keychain to store <user>"
+   * dialog and then fails. When `security` confirmed that neither item is in
+   * the search list and that there is no default Keychain, Claude Code under
+   * the same HOME reads nothing from the Keychain and uses the credentials
+   * file, so there is nothing to sync and the ownership record is not created.
+   * Anything less certain (an item that exists or could not be confirmed
+   * missing, a timeout, another error) keeps the Keychain path and its
+   * fail-closed errors. Existing items are updated in place, which works
+   * without a default Keychain.
+   */
+  private async nothingToSyncWithoutDefaultKeychain(
+    existing: KeychainRead,
+    ownership: KeychainRead,
+  ): Promise<boolean> {
+    if (!existing.confirmedMissing || !ownership.confirmedMissing) {
+      return false;
+    }
+    try {
+      await this.runSecurity({
+        args: ['default-keychain'],
+        timeoutMs: SECURITY_TIMEOUT_MS,
+      });
+      return false;
+    } catch (err) {
+      return isExactSecurityFailure(err, NO_DEFAULT_KEYCHAIN);
+    }
+  }
+
+  private async read(service: string): Promise<KeychainRead> {
     let account: string;
     try {
       account = this.account();
@@ -429,7 +528,7 @@ export class MacosKeychainCredentialStore {
         args: ['find-generic-password', '-s', service, '-a', account, '-w'],
         timeoutMs: SECURITY_TIMEOUT_MS,
       });
-      return output.stdout.trim();
+      return { value: output.stdout.trim(), confirmedMissing: false };
     } catch (err) {
       const stderr =
         err instanceof SecurityCommandError
@@ -441,7 +540,10 @@ export class MacosKeychainCredentialStore {
         (err instanceof SecurityCommandError && err.exitCode === 44) ||
         stderr.toLowerCase().includes(NOT_FOUND_MARKER)
       ) {
-        return null;
+        return {
+          value: null,
+          confirmedMissing: isExactSecurityFailure(err, ITEM_NOT_FOUND),
+        };
       }
       throw new MacosKeychainCredentialError(
         `Unable to read macOS Keychain item ${service}`,
@@ -508,6 +610,7 @@ export class MacosKeychainCredentialStore {
     service: string,
     providerId: string,
     credentialFingerprint: string | null,
+    grantId?: string | null,
   ): Promise<void> {
     await this.write(
       `${service}${OWNERSHIP_SUFFIX}`,
@@ -515,6 +618,7 @@ export class MacosKeychainCredentialStore {
         version: 1,
         providerId,
         credentialFingerprint,
+        ...(grantId !== undefined ? { grantId } : {}),
       } satisfies KeychainOwnership),
     );
   }
@@ -533,18 +637,29 @@ export class MacosKeychainCredentialStore {
 
     const service = claudeKeychainServiceName(configDir);
     return await this.withServiceLock(service, async () => {
-      const [existingJson, ownershipJson] = await Promise.all([
+      const [existingRead, ownershipRead] = await Promise.all([
         this.read(service),
         this.read(`${service}${OWNERSHIP_SUFFIX}`),
       ]);
+      const existingJson = existingRead.value;
+      const ownershipJson = ownershipRead.value;
       const desiredFingerprint = oauthFingerprint(desired);
       const ownership = ownershipJson ? parseOwnership(ownershipJson) : null;
 
       if (existingJson === null) {
+        if (
+          await this.nothingToSyncWithoutDefaultKeychain(
+            existingRead,
+            ownershipRead,
+          )
+        ) {
+          return desired;
+        }
         await this.writeOwnership(
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
@@ -580,24 +695,37 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
 
       const existingFingerprint = oauthFingerprint(existingOauth);
-      if (!ownership) {
+      // Nothing confirms what HappyClaw last wrote here: there is no
+      // ownership item yet, or this provider holds it without a fingerprint
+      // because a switch to it records the owner before writing the token
+      // and that write did not finish (the item still holds the previous
+      // account's token). remove() strips the token before it clears the
+      // fingerprint, so what it leaves takes the no-OAuth branch above.
+      if (
+        !ownership ||
+        (ownership.providerId === options.providerId &&
+          ownership.credentialFingerprint === null)
+      ) {
         if (oauthEqual(existingOauth, desired)) {
           await this.writeOwnership(
             service,
             options.providerId,
             desiredFingerprint,
+            options.grantId,
           );
           return desired;
         }
         if (!sharesCredentialLineage(existingOauth, desired)) {
           // No ownership item means this is the first reconcile after the
-          // upgrade that introduced ownership tracking, so an unrelated
-          // credential is the expected state rather than a suspicious one.
+          // upgrade that introduced ownership tracking, and an unconfirmed
+          // one an interrupted switch, so an unrelated credential is the
+          // expected state rather than a suspicious one.
           //
           // Failing closed here is unrecoverable for a multi-account provider
           // pool: the item holds whichever account was seeded last, the pool
@@ -608,15 +736,15 @@ export class MacosKeychainCredentialStore {
           // There is also no third party to protect. The service name is
           // derived from HappyClaw's own CLAUDE_CONFIG_DIR, so HappyClaw is the
           // only writer of that item. Adopt the selected provider and record
-          // ownership; this is a one-shot migration that reproduces the
-          // pre-ownership behaviour, and every later reconcile takes the
-          // rotation-aware branches below.
+          // ownership once, as before ownership tracking; every later
+          // reconcile takes the rotation-aware branches below.
           const migrated = mergeClaudeKeychainPayload(existingJson, desired);
           if (migrated !== null) await this.write(service, migrated);
           await this.writeOwnership(
             service,
             options.providerId,
             desiredFingerprint,
+            options.grantId,
           );
           return desired;
         }
@@ -626,6 +754,7 @@ export class MacosKeychainCredentialStore {
             service,
             options.providerId,
             existingFingerprint,
+            options.grantId,
           );
           return existingOauth;
         }
@@ -635,6 +764,7 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
@@ -655,16 +785,24 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
 
       if (existingFingerprint === desiredFingerprint) {
-        if (ownership.credentialFingerprint !== desiredFingerprint) {
+        // Also records the login on a record written before logins were
+        // recorded here, so a later conflict can tell a new sign-in apart.
+        if (
+          ownership.credentialFingerprint !== desiredFingerprint ||
+          (options.grantId !== undefined &&
+            ownership.grantId !== options.grantId)
+        ) {
           await this.writeOwnership(
             service,
             options.providerId,
             desiredFingerprint,
+            options.grantId,
           );
         }
         return desired;
@@ -676,6 +814,7 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           existingFingerprint,
+          options.grantId,
         );
         return existingOauth;
       }
@@ -687,13 +826,60 @@ export class MacosKeychainCredentialStore {
           service,
           options.providerId,
           desiredFingerprint,
+          options.grantId,
         );
         return desired;
       }
 
-      throw new MacosKeychainCredentialError(
-        'Provider and Keychain OAuth credentials changed concurrently',
-      );
+      // Both moved since the last confirmed write. Typically a run on an
+      // API-key connection left this item to its owner, Claude Code there
+      // refreshed the token in it, and the provider was signed in again.
+      // A provider holding a login other than the one recorded here was
+      // signed in again (or given pasted credentials) after HappyClaw last
+      // wrote or checked this item. Only HappyClaw writes logins into it, so
+      // the Keychain can only hold Claude Code's refresh of an older login:
+      // the explicit sign-in wins, as in the previous-owner harvest, and the
+      // dropped refresh belongs to a login the provider no longer stores.
+      // Expiry times cannot tell these apart: a pasted credential keeps the
+      // expiry it was exported with, and the host renews the same login
+      // right before a launch.
+      if (
+        options.grantId !== undefined &&
+        ownership.grantId !== undefined &&
+        options.grantId !== ownership.grantId
+      ) {
+        logger.warn(
+          {
+            folder: options.folder ?? null,
+            service,
+            providerId: options.providerId,
+          },
+          'Replacing a Keychain OAuth refresh of a replaced login with the provider sign-in',
+        );
+        const merged = mergeClaudeKeychainPayload(existingJson, desired);
+        if (merged !== null) await this.write(service, merged);
+        await this.writeOwnership(
+          service,
+          options.providerId,
+          desiredFingerprint,
+          options.grantId,
+        );
+        return desired;
+      }
+
+      // The same login on both sides, or no record of which login was
+      // written: either credential may be the live one, so neither is
+      // overwritten. A record from before logins were recorded here notes
+      // the provider's current one, so signing in again settles this.
+      if (ownership.grantId === undefined && options.grantId !== undefined) {
+        await this.writeOwnership(
+          service,
+          options.providerId,
+          ownership.credentialFingerprint,
+          options.grantId,
+        );
+      }
+      throw new MacosKeychainCredentialConflictError();
     });
   }
 
@@ -808,10 +994,20 @@ export class MacosKeychainCredentialStore {
     }
     const service = claudeKeychainServiceName(configDir);
     await this.withServiceLock(service, async () => {
-      const [existingJson, ownershipJson] = await Promise.all([
+      const [existingRead, ownershipRead] = await Promise.all([
         this.read(service),
         this.read(`${service}${OWNERSHIP_SUFFIX}`),
       ]);
+      if (
+        await this.nothingToSyncWithoutDefaultKeychain(
+          existingRead,
+          ownershipRead,
+        )
+      ) {
+        return;
+      }
+      const existingJson = existingRead.value;
+      const ownershipJson = ownershipRead.value;
       const ownership =
         ownershipJson !== null ? parseOwnership(ownershipJson) : null;
       if (existingJson !== null) {
