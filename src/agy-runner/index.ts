@@ -184,9 +184,10 @@ function wasProactiveFinalAlreadySent(inputTurnId?: string): boolean {
   }
 }
 
-async function publishProactiveFinalMessage(
+async function publishProactiveMessage(
   input: AgyRunnerInput,
   text: string,
+  deliveryRole: 'progress' | 'final',
   inputTurnId?: string,
 ): Promise<void> {
   const trimmed = text.trim();
@@ -200,7 +201,7 @@ async function publishProactiveFinalMessage(
       groupFolder: input.groupFolder,
       timestamp: new Date().toISOString(),
       text: trimmed,
-      deliveryRole: 'final',
+      deliveryRole,
       presentation: 'native',
       interactionMode: 'proactive',
       requestId,
@@ -212,8 +213,9 @@ async function publishProactiveFinalMessage(
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2));
     fs.renameSync(tmpPath, finalPath);
 
-    // Wait briefly for the host IPC watcher to acknowledge delivery so the
-    // terminal ContainerOutput lands after nativeDelivered is recorded.
+    // Wait briefly for the host IPC watcher to acknowledge delivery so progress
+    // messages stay ordered and the terminal ContainerOutput lands after
+    // nativeDelivered is recorded.
     const resultFile = path.join(
       IPC_MESSAGE_RESULTS_DIR,
       `send_message_result_${requestId}.json`,
@@ -232,7 +234,7 @@ async function publishProactiveFinalMessage(
     }
   } catch (err) {
     log(
-      `Failed to publish proactive final IPC message: ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to publish proactive ${deliveryRole} IPC message: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 }
@@ -569,8 +571,10 @@ async function main(): Promise<void> {
     },
   });
 
+  const isProactiveMode = input.interactionMode === 'proactive';
   const translator = new AgyStreamTranslator(input.sessionId, model, {
-    enableInterimFlush: input.interactionMode !== 'proactive',
+    enableInterimFlush: true,
+    fallbackToLastInterimOnEmpty: !isProactiveMode,
   });
   let childExited = false;
   let childExitError: string | null = null;
@@ -630,12 +634,27 @@ async function main(): Promise<void> {
   let activeInputTurnId: string | undefined;
   let pendingTerminalFrame: AgyRunnerOutputFrame | null = null;
   let interimFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let proactiveIpcChain: Promise<void> = Promise.resolve();
 
   const clearInterimFlushTimer = () => {
     if (interimFlushTimer) {
       clearTimeout(interimFlushTimer);
       interimFlushTimer = null;
     }
+  };
+
+  const emitInterimFrame = (frame: AgyRunnerOutputFrame) => {
+    if (isProactiveMode) {
+      const text = frame.result?.trim();
+      if (!text) return;
+      const turnIdForFlush = activeInputTurnId;
+      proactiveIpcChain = proactiveIpcChain.then(async () => {
+        if (wasProactiveFinalAlreadySent(turnIdForFlush)) return;
+        await publishProactiveMessage(input, text, 'progress', turnIdForFlush);
+      });
+      return;
+    }
+    writeOutput(frame);
   };
 
   const scheduleInterimFlushIfNeeded = () => {
@@ -651,7 +670,7 @@ async function main(): Promise<void> {
       if (receivedResultForCurrentTurn || childExited) return;
       const interimFrame = translator.flushPendingSegment();
       if (interimFrame) {
-        writeOutput(interimFrame);
+        emitInterimFrame(interimFrame);
       }
     }, INTERIM_SEGMENT_FLUSH_MS);
   };
@@ -659,6 +678,8 @@ async function main(): Promise<void> {
   rl.on('line', (line) => {
     const frames = translator.translateLine(line);
     for (const frame of frames) {
+      const isInterimFrame =
+        frame.status === 'success' && frame.inputTurnCompleted === false;
       const isTerminalFrame =
         (frame.status === 'success' && frame.inputTurnCompleted !== false) ||
         frame.status === 'error';
@@ -668,6 +689,9 @@ async function main(): Promise<void> {
         receivedResultForCurrentTurn = true;
         lastTurnStatus = frame.status as 'success' | 'error';
         signalTurnDone();
+      } else if (isInterimFrame) {
+        clearInterimFlushTimer();
+        emitInterimFrame(frame);
       } else {
         writeOutput(frame);
       }
@@ -845,17 +869,20 @@ async function main(): Promise<void> {
     if (pendingTerminalFrame) {
       const terminalFrame: AgyRunnerOutputFrame = pendingTerminalFrame;
       pendingTerminalFrame = null;
-      if (
-        terminalFrame.status === 'success' &&
-        input.interactionMode === 'proactive' &&
-        terminalFrame.result &&
-        !wasProactiveFinalAlreadySent(activeInputTurnId)
-      ) {
-        await publishProactiveFinalMessage(
-          input,
-          terminalFrame.result,
-          activeInputTurnId,
-        );
+      if (isProactiveMode) {
+        await proactiveIpcChain;
+        if (
+          terminalFrame.status === 'success' &&
+          terminalFrame.result &&
+          !wasProactiveFinalAlreadySent(activeInputTurnId)
+        ) {
+          await publishProactiveMessage(
+            input,
+            terminalFrame.result,
+            'final',
+            activeInputTurnId,
+          );
+        }
       }
       writeOutput(terminalFrame);
     } else if (!receivedResultForCurrentTurn) {

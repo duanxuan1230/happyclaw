@@ -352,7 +352,61 @@ describe('AgyStreamTranslator', () => {
     });
   });
 
-  it('does not flush interim segments when enableInterimFlush is false (proactive mode)', () => {
+  it('does not repeat last interim segment when fallbackToLastInterimOnEmpty is false (proactive mode)', () => {
+    const translator = new AgyStreamTranslator(
+      'conv-pro-nodup',
+      'gemini-4-neon-medium',
+      {
+        enableInterimFlush: true,
+        fallbackToLastInterimOnEmpty: false,
+      },
+    );
+    translator.setTurnCorrelation({ inputTurnId: 'in-pro-nodup' });
+
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: '第一段',
+        },
+      }),
+    );
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '\n',
+        },
+      }),
+    );
+    const interim = translator.flushPendingSegment();
+    expect(interim?.result).toBe('第一段');
+
+    const finalFrames = translator.translateLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: '第一段\n',
+        },
+      }),
+    );
+    expect(finalFrames[0]).toMatchObject({
+      status: 'success',
+      result: null,
+      pendingBgTasks: 0,
+      inputTurnCompleted: true,
+      queryIdle: true,
+    });
+  });
+
+  it('does not flush interim segments when enableInterimFlush is false', () => {
     const translator = new AgyStreamTranslator(
       'conv-pro',
       'gemini-4-neon-medium',

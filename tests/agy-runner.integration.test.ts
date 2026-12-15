@@ -122,6 +122,71 @@ if (args[0] === 'acp' && args[1] === '--login') {
       );
     }
 
+    if (content.includes('[MULTI_SEGMENT]')) {
+      process.stdout.write(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: convId,
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: '第一段进度消息',
+          },
+        }) + '\\n',
+      );
+      process.stdout.write(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: convId,
+            step_index: 1,
+            state: 'DONE',
+            step_type: 'agent_response',
+            text_delta: '\\n',
+          },
+        }) + '\\n',
+      );
+      setTimeout(() => {
+        process.stdout.write(
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: convId,
+              step_index: 3,
+              state: 'ACTIVE',
+              step_type: 'agent_response',
+              text_delta: '第二段最终结果',
+            },
+          }) + '\\n',
+        );
+        process.stdout.write(
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: convId,
+              step_index: 3,
+              state: 'DONE',
+              step_type: 'agent_response',
+              text_delta: '\\n',
+            },
+          }) + '\\n',
+        );
+        process.stdout.write(
+          JSON.stringify({
+            event: 'result',
+            conversation_id: convId,
+            result: {
+              conversation_id: convId,
+              status: 'SUCCESS',
+              response: '第一段进度消息\\n第二段最终结果\\n',
+            },
+          }) + '\\n',
+        );
+      }, 220);
+      return;
+    }
+
     if (content.includes('[HOLD_FOR_INTERRUPT]')) {
       process.stdout.write(
         JSON.stringify({
@@ -633,6 +698,97 @@ describe('agy-runner subprocess integration', () => {
         presentation: 'native',
         interactionMode: 'proactive',
         inputTurnId: 'turn-pro',
+      });
+
+      fs.writeFileSync(path.join(ipcDir, 'input', '_close'), '');
+      expect(await runner.waitForExit()).toBe(0);
+    } finally {
+      clearInterval(ackInterval);
+      runner.kill();
+    }
+  });
+
+  it('publishes proactive progress IPC before final when a turn spans multiple segments', async () => {
+    const caseDir = fs.mkdtempSync(
+      path.join(scratchRoot, 'case-proactive-multi-'),
+    );
+    const wsDir = path.join(caseDir, 'ws');
+    const ipcDir = path.join(caseDir, 'ipc');
+    const logFile = path.join(caseDir, 'fake-agy.jsonl');
+    const messagesDir = path.join(ipcDir, 'messages');
+    const resultsDir = path.join(ipcDir, 'message-results');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(path.join(ipcDir, 'input'), { recursive: true });
+    fs.mkdirSync(messagesDir, { recursive: true });
+    fs.mkdirSync(resultsDir, { recursive: true });
+
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+    const ackInterval = setInterval(() => {
+      for (const file of fs.readdirSync(messagesDir).sort()) {
+        if (!file.endsWith('.json')) continue;
+        const full = path.join(messagesDir, file);
+        const payload = JSON.parse(fs.readFileSync(full, 'utf-8')) as Record<
+          string,
+          unknown
+        >;
+        capturedPayloads.push(payload);
+        fs.unlinkSync(full);
+        if (typeof payload.requestId === 'string') {
+          fs.writeFileSync(
+            path.join(
+              resultsDir,
+              `send_message_result_${payload.requestId}.json`,
+            ),
+            JSON.stringify({ ok: true }),
+          );
+        }
+      }
+    }, 15);
+
+    const runner = spawnAgyRunner({
+      cwd: wsDir,
+      ipcDir,
+      logFile,
+      extraEnv: { HAPPYCLAW_AGY_INTERIM_FLUSH_MS: '40' },
+      input: {
+        prompt: 'Test [MULTI_SEGMENT]',
+        queryRunId: 'qr-pro-multi',
+        turnId: 'turn-pro-multi',
+        groupFolder: 'main',
+        chatJid: 'web:main',
+        interactionMode: 'proactive',
+      },
+    });
+
+    try {
+      const done = await runner.waitForFrame(
+        (f) => f.status === 'success' && f.queryRunId === 'qr-pro-multi',
+      );
+      expect(done).toMatchObject({
+        status: 'success',
+        result: '第二段最终结果',
+        inputTurnCompleted: true,
+        queryIdle: true,
+      });
+
+      // Proactive mode must not emit interim ContainerOutput success frames
+      const successFrames = runner.frames.filter((f) => f.status === 'success');
+      expect(successFrames).toHaveLength(1);
+
+      expect(capturedPayloads).toHaveLength(2);
+      expect(capturedPayloads[0]).toMatchObject({
+        type: 'message',
+        deliveryRole: 'progress',
+        interactionMode: 'proactive',
+        inputTurnId: 'turn-pro-multi',
+        text: '第一段进度消息',
+      });
+      expect(capturedPayloads[1]).toMatchObject({
+        type: 'message',
+        deliveryRole: 'final',
+        interactionMode: 'proactive',
+        inputTurnId: 'turn-pro-multi',
+        text: '第二段最终结果',
       });
 
       fs.writeFileSync(path.join(ipcDir, 'input', '_close'), '');

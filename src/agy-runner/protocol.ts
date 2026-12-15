@@ -157,6 +157,7 @@ export class AgyStreamTranslator {
   private readonly startedSubagents = new Set<string>();
   private correlation: AgyTurnCorrelation = {};
   private readonly enableInterimFlush: boolean;
+  private readonly fallbackToLastInterimOnEmpty: boolean;
   private activeResponseStepIndex: number | null = null;
   private activeResponseBuffer = '';
   private pendingCompletedSegment: {
@@ -170,11 +171,16 @@ export class AgyStreamTranslator {
   constructor(
     initialSessionId?: string,
     initialModel?: string,
-    options?: { enableInterimFlush?: boolean },
+    options?: {
+      enableInterimFlush?: boolean;
+      fallbackToLastInterimOnEmpty?: boolean;
+    },
   ) {
     this.sessionId = initialSessionId;
     this.model = initialModel;
     this.enableInterimFlush = options?.enableInterimFlush ?? true;
+    this.fallbackToLastInterimOnEmpty =
+      options?.fallbackToLastInterimOnEmpty ?? true;
   }
 
   setTurnCorrelation(correlation: AgyTurnCorrelation): void {
@@ -527,8 +533,13 @@ export class AgyStreamTranslator {
         }
       }
       // If everything was already flushed as interim segments, settle the held
-      // sequence with the last clean segment so the host clears the hold notice.
-      if (!responseText && this.lastEmittedInterimText) {
+      // sequence with the last clean segment in assistant mode so the host
+      // clears the hold notice; in proactive mode, avoid re-sending a duplicate.
+      if (
+        !responseText &&
+        this.fallbackToLastInterimOnEmpty &&
+        this.lastEmittedInterimText
+      ) {
         responseText = this.lastEmittedInterimText;
       }
     }
