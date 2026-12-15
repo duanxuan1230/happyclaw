@@ -73,6 +73,14 @@ const IPC_INPUT_INTERRUPT_REASON_SENTINEL = path.join(
   '_interrupt_reason',
 );
 const IPC_POLL_MS = 500;
+const INTERIM_SEGMENT_FLUSH_MS = (() => {
+  const raw = process.env.HAPPYCLAW_AGY_INTERIM_FLUSH_MS;
+  if (raw !== undefined) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return 1200;
+})();
 
 function writeTurnContextFile(
   input: AgyRunnerInput,
@@ -561,7 +569,9 @@ async function main(): Promise<void> {
     },
   });
 
-  const translator = new AgyStreamTranslator(input.sessionId, model);
+  const translator = new AgyStreamTranslator(input.sessionId, model, {
+    enableInterimFlush: input.interactionMode !== 'proactive',
+  });
   let childExited = false;
   let childExitError: string | null = null;
   let stderrTail = '';
@@ -619,18 +629,51 @@ async function main(): Promise<void> {
   let lastTurnStatus: 'success' | 'error' | null = null;
   let activeInputTurnId: string | undefined;
   let pendingTerminalFrame: AgyRunnerOutputFrame | null = null;
+  let interimFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearInterimFlushTimer = () => {
+    if (interimFlushTimer) {
+      clearTimeout(interimFlushTimer);
+      interimFlushTimer = null;
+    }
+  };
+
+  const scheduleInterimFlushIfNeeded = () => {
+    if (
+      INTERIM_SEGMENT_FLUSH_MS <= 0 ||
+      interimFlushTimer ||
+      !translator.hasPendingSegment()
+    ) {
+      return;
+    }
+    interimFlushTimer = setTimeout(() => {
+      interimFlushTimer = null;
+      if (receivedResultForCurrentTurn || childExited) return;
+      const interimFrame = translator.flushPendingSegment();
+      if (interimFrame) {
+        writeOutput(interimFrame);
+      }
+    }, INTERIM_SEGMENT_FLUSH_MS);
+  };
 
   rl.on('line', (line) => {
     const frames = translator.translateLine(line);
     for (const frame of frames) {
-      if (frame.status === 'success' || frame.status === 'error') {
+      const isTerminalFrame =
+        (frame.status === 'success' && frame.inputTurnCompleted !== false) ||
+        frame.status === 'error';
+      if (isTerminalFrame) {
+        clearInterimFlushTimer();
         pendingTerminalFrame = frame;
         receivedResultForCurrentTurn = true;
-        lastTurnStatus = frame.status;
+        lastTurnStatus = frame.status as 'success' | 'error';
         signalTurnDone();
       } else {
         writeOutput(frame);
       }
+    }
+    if (!receivedResultForCurrentTurn && !childExited) {
+      scheduleInterimFlushIfNeeded();
     }
   });
 
@@ -756,6 +799,7 @@ async function main(): Promise<void> {
 
     await waitForTurnResult();
 
+    clearInterimFlushTimer();
     clearInterval(interruptPoll);
     if (interruptWatcher) {
       try {

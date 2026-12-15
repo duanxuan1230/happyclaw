@@ -224,6 +224,186 @@ describe('AgyStreamTranslator', () => {
       '{"event":"user","message":{"content":"hi"}}\n',
     );
   });
+
+  it('flushes completed interim agent_response segments and deduplicates final result', () => {
+    const translator = new AgyStreamTranslator(
+      'conv-multi',
+      'gemini-4-neon-medium',
+    );
+    translator.setTurnCorrelation({
+      queryRunId: 'q-multi',
+      turnId: 't-multi',
+      inputTurnId: 'in-multi',
+    });
+
+    // Segment 1: agent announces build start and waits for background task
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: '开始构建',
+        },
+      }),
+    );
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '\n',
+        },
+      }),
+    );
+
+    expect(translator.hasPendingSegment()).toBe(true);
+    const interim1 = translator.flushPendingSegment();
+    expect(interim1).toMatchObject({
+      status: 'success',
+      result: '开始构建',
+      pendingBgTasks: 1,
+      sdkMessageUuid: 'agy-step-1',
+      inputTurnCompleted: false,
+      queryIdle: false,
+      inputTurnId: 'in-multi',
+    });
+    expect(translator.hasPendingSegment()).toBe(false);
+
+    // Segment 2: completed, then segment 3 starts immediately -> auto-flushes segment 2
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 3,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: '前端已完成',
+        },
+      }),
+    );
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 3,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '\n',
+        },
+      }),
+    );
+
+    const seg3StartFrames = translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 5,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: '全部搞定',
+        },
+      }),
+    );
+    expect(seg3StartFrames).toHaveLength(2);
+    expect(seg3StartFrames[0]).toMatchObject({
+      status: 'success',
+      result: '前端已完成',
+      pendingBgTasks: 1,
+      sdkMessageUuid: 'agy-step-3',
+      inputTurnCompleted: false,
+      queryIdle: false,
+    });
+    expect(seg3StartFrames[1].streamEvent?.eventType).toBe('text_delta');
+
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 5,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '\n',
+        },
+      }),
+    );
+
+    // Final result arrives immediately with all 3 segments concatenated
+    const finalFrames = translator.translateLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'conv-multi',
+          status: 'SUCCESS',
+          response: '开始构建\n前端已完成\n全部搞定\n',
+        },
+      }),
+    );
+    expect(finalFrames).toHaveLength(1);
+    expect(finalFrames[0]).toMatchObject({
+      status: 'success',
+      result: '全部搞定',
+      pendingBgTasks: 0,
+      inputTurnCompleted: true,
+      queryIdle: true,
+    });
+  });
+
+  it('does not flush interim segments when enableInterimFlush is false (proactive mode)', () => {
+    const translator = new AgyStreamTranslator(
+      'conv-pro',
+      'gemini-4-neon-medium',
+      {
+        enableInterimFlush: false,
+      },
+    );
+    translator.setTurnCorrelation({ inputTurnId: 'in-pro' });
+
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: '第一段',
+        },
+      }),
+    );
+    translator.translateLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '\n',
+        },
+      }),
+    );
+
+    expect(translator.hasPendingSegment()).toBe(false);
+    expect(translator.flushPendingSegment()).toBeNull();
+
+    const finalFrames = translator.translateLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: '第一段\n第二段\n',
+        },
+      }),
+    );
+    expect(finalFrames[0]).toMatchObject({
+      status: 'success',
+      result: '第一段\n第二段\n',
+      inputTurnCompleted: true,
+    });
+    expect(finalFrames[0].pendingBgTasks).toBeUndefined();
+  });
 });
 
 describe('buildFreshSessionInstructions', () => {

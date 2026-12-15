@@ -95,6 +95,8 @@ export interface AgyRunnerOutputFrame {
   inputTurnId?: string;
   inputTurnCompleted?: boolean;
   queryIdle?: boolean;
+  pendingBgTasks?: number;
+  sdkMessageUuid?: string;
   ipcReceipts?: unknown[];
 }
 
@@ -154,14 +156,74 @@ export class AgyStreamTranslator {
   private readonly startedToolSteps = new Set<number>();
   private readonly startedSubagents = new Set<string>();
   private correlation: AgyTurnCorrelation = {};
+  private readonly enableInterimFlush: boolean;
+  private activeResponseStepIndex: number | null = null;
+  private activeResponseBuffer = '';
+  private pendingCompletedSegment: {
+    stepIndex: number;
+    rawText: string;
+  } | null = null;
+  private emittedInterimRawPrefix = '';
+  private lastEmittedInterimText = '';
+  private emittedInterimCount = 0;
 
-  constructor(initialSessionId?: string, initialModel?: string) {
+  constructor(
+    initialSessionId?: string,
+    initialModel?: string,
+    options?: { enableInterimFlush?: boolean },
+  ) {
     this.sessionId = initialSessionId;
     this.model = initialModel;
+    this.enableInterimFlush = options?.enableInterimFlush ?? true;
   }
 
   setTurnCorrelation(correlation: AgyTurnCorrelation): void {
     this.correlation = { ...correlation };
+    this.activeResponseStepIndex = null;
+    this.activeResponseBuffer = '';
+    this.pendingCompletedSegment = null;
+    this.emittedInterimRawPrefix = '';
+    this.lastEmittedInterimText = '';
+    this.emittedInterimCount = 0;
+  }
+
+  hasPendingSegment(): boolean {
+    return this.enableInterimFlush && this.pendingCompletedSegment !== null;
+  }
+
+  /**
+   * Flush a completed `agent_response` segment as an interim held `success`
+   * frame so non-streaming IM channels (QQ/Telegram) receive progress updates
+   * immediately instead of waiting for the final `result` event.
+   */
+  flushPendingSegment(): AgyRunnerOutputFrame | null {
+    if (!this.enableInterimFlush) return null;
+    const pending = this.pendingCompletedSegment;
+    if (!pending) return null;
+    this.pendingCompletedSegment = null;
+
+    const trimmed = pending.rawText.trim();
+    if (!trimmed) return null;
+
+    this.emittedInterimRawPrefix += pending.rawText;
+    this.lastEmittedInterimText = trimmed;
+    this.emittedInterimCount += 1;
+
+    const queryRunId = this.correlation.queryRunId;
+    return {
+      status: 'success',
+      result: trimmed,
+      pendingBgTasks: 1,
+      sdkMessageUuid: `agy-step-${pending.stepIndex}`,
+      ...(this.sessionId ? { newSessionId: this.sessionId } : {}),
+      ...(queryRunId ? { queryRunId } : {}),
+      ...(this.correlation.turnId ? { turnId: this.correlation.turnId } : {}),
+      ...(this.correlation.inputTurnId
+        ? { inputTurnId: this.correlation.inputTurnId }
+        : {}),
+      inputTurnCompleted: false,
+      queryIdle: false,
+    };
   }
 
   getSessionId(): string | undefined {
@@ -247,7 +309,22 @@ export class AgyStreamTranslator {
     const queryRunId = this.correlation.queryRunId;
 
     if (step.step_type === 'agent_response') {
+      const stepIdx = step.step_index ?? 0;
+      if (
+        this.pendingCompletedSegment &&
+        this.pendingCompletedSegment.stepIndex !== stepIdx
+      ) {
+        const flushed = this.flushPendingSegment();
+        if (flushed) frames.push(flushed);
+      }
+
+      if (this.activeResponseStepIndex !== stepIdx) {
+        this.activeResponseStepIndex = stepIdx;
+        this.activeResponseBuffer = '';
+      }
+
       if (typeof step.text_delta === 'string' && step.text_delta.length > 0) {
+        this.activeResponseBuffer += step.text_delta;
         frames.push({
           status: 'stream',
           result: null,
@@ -258,6 +335,15 @@ export class AgyStreamTranslator {
             text: step.text_delta,
           },
         });
+      }
+
+      if (step.state === 'DONE') {
+        const rawText = this.activeResponseBuffer;
+        this.activeResponseStepIndex = null;
+        this.activeResponseBuffer = '';
+        if (rawText.trim()) {
+          this.pendingCompletedSegment = { stepIndex: stepIdx, rawText };
+        }
       }
       return frames;
     }
@@ -408,6 +494,10 @@ export class AgyStreamTranslator {
     }
 
     const isSuccess = result.status === 'SUCCESS';
+    this.pendingCompletedSegment = null;
+    this.activeResponseStepIndex = null;
+    this.activeResponseBuffer = '';
+
     let responseText = result.response ?? '';
     if (
       isSuccess &&
@@ -419,6 +509,28 @@ export class AgyStreamTranslator {
         .map((d) => d.display_name || d.action || 'tool')
         .join(', ');
       responseText = `AGY 工具权限被拒绝：${names}`;
+    }
+
+    if (isSuccess && this.emittedInterimCount > 0 && responseText) {
+      if (
+        this.emittedInterimRawPrefix &&
+        responseText.startsWith(this.emittedInterimRawPrefix)
+      ) {
+        responseText = responseText
+          .slice(this.emittedInterimRawPrefix.length)
+          .trim();
+      } else {
+        const trimmedPrefix = this.emittedInterimRawPrefix.trim();
+        const trimmedResponse = responseText.trim();
+        if (trimmedPrefix && trimmedResponse.startsWith(trimmedPrefix)) {
+          responseText = trimmedResponse.slice(trimmedPrefix.length).trim();
+        }
+      }
+      // If everything was already flushed as interim segments, settle the held
+      // sequence with the last clean segment so the host clears the hold notice.
+      if (!responseText && this.lastEmittedInterimText) {
+        responseText = this.lastEmittedInterimText;
+      }
     }
 
     const receiptFields =
@@ -437,6 +549,7 @@ export class AgyStreamTranslator {
       frames.push({
         status: 'success',
         result: responseText || null,
+        ...(this.emittedInterimCount > 0 ? { pendingBgTasks: 0 } : {}),
         ...(this.sessionId ? { newSessionId: this.sessionId } : {}),
         ...(queryRunId ? { queryRunId } : {}),
         ...turnFields,
