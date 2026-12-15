@@ -479,6 +479,7 @@ describe('buildFreshSessionInstructions', () => {
       expect(merged).toContain('Agent identity');
       expect(merged).toContain('Global rule');
       expect(merged).toContain('Workspace rule');
+      expect(merged).toContain('delivery_role: "progress"');
 
       // When claudeConfigDir points to the same dir, CLAUDE.md is not duplicated
       const deduped = buildFreshSessionInstructions({
@@ -486,6 +487,7 @@ describe('buildFreshSessionInstructions', () => {
         claudeConfigDir: wsDir,
       });
       expect(deduped?.match(/Workspace rule/g)?.length).toBe(1);
+      expect(deduped).toContain('delivery_role: "progress"');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
