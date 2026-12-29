@@ -3375,7 +3375,7 @@ export function buildContainerArgs(
   if (agyLaunch) {
     args.push(
       '-c',
-      'cat > /tmp/input.json && chmod 644 /tmp/input.json && exec runuser -u node -- node /opt/happyclaw-host-dist/agy-runner/index.js < /tmp/input.json',
+      'if [ -f /workspace/env-dir/env ]; then set -a; . /workspace/env-dir/env; set +a; fi; export HAPPYCLAW_RUNNER=agy HAPPYCLAW_AGY_BIN=/usr/local/bin/agy HAPPYCLAW_WORKSPACE_GROUP=/workspace/group HAPPYCLAW_WORKSPACE_IPC=/workspace/ipc CLAUDE_CONFIG_DIR=/home/node/.claude; cat > /tmp/input.json && chmod 644 /tmp/input.json && exec runuser -u node -- node /opt/happyclaw-host-dist/agy-runner/index.js < /tmp/input.json',
     );
   }
 
