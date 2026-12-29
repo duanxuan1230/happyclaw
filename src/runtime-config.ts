@@ -476,6 +476,10 @@ export interface ClaudeProviderConfig {
    * limits count toward CLAUDE_CODE_MAX_OUTPUT_TOKENS like the roles'.
    */
   subagentModels?: string[];
+  /** Execution runner backend; omitted means default Claude Code SDK runner. */
+  runner?: ProviderRunner;
+  /** Isolated AGY OAuth profile directory ID under data/config/agy-profiles/. */
+  agyProfileId?: string;
   updatedAt: string | null;
 }
 
@@ -3528,6 +3532,10 @@ export function providerToConfig(
     anthropicModel: provider.anthropicModel,
     ...(provider.models ? { models: provider.models } : {}),
     ...(provider.roles ? { roles: provider.roles } : {}),
+    ...(provider.runner === 'agy' ? { runner: 'agy' as const } : {}),
+    ...(isValidAgyProfileId(provider.agyProfileId)
+      ? { agyProfileId: provider.agyProfileId }
+      : {}),
     updatedAt: provider.updatedAt,
   };
 }
@@ -4475,6 +4483,18 @@ export function mergeClaudeEnvConfig(
       : {}),
     ...(!override.anthropicBaseUrl && global.subagentModels
       ? { subagentModels: global.subagentModels }
+      : {}),
+    ...(!hasExplicitAuth &&
+    !override.anthropicBaseUrl &&
+    !override.claudeCodeOauthToken &&
+    !override.claudeOAuthCredentials &&
+    global.runner === 'agy'
+      ? {
+          runner: 'agy' as const,
+          ...(isValidAgyProfileId(global.agyProfileId)
+            ? { agyProfileId: global.agyProfileId }
+            : {}),
+        }
       : {}),
     updatedAt: global.updatedAt,
   };

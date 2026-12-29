@@ -28,6 +28,7 @@ import {
 import { normalizeKabooTokenUsage } from './kaboo-pricing.js';
 import type { UsagePayload } from './usage-service.js';
 import { logger } from './logger.js';
+import { agyQueryWithUsage } from './agy-runner/query.js';
 import {
   CodexGatewayRunnerLease,
   applyCodexGatewayNoProxy,
@@ -126,6 +127,16 @@ export async function sdkQuery(
   // the way Claude Code's own background calls do; else on its model.
   const globalConfig = getClaudeProviderConfig();
   const smallFast = opts?.model ? undefined : globalConfig.roles?.smallFast;
+  if (globalConfig.runner === 'agy') {
+    const globalProvider = getGlobalProvider();
+    const res = await agyQueryWithUsage(prompt, {
+      model: opts?.model || smallFast || globalConfig.anthropicModel || undefined,
+      agyProfileId: globalConfig.agyProfileId,
+      customEnv: globalProvider?.customEnv ?? {},
+      timeout,
+    });
+    return res.text;
+  }
   const storedConfig = smallFast
     ? { ...globalConfig, anthropicModel: smallFast }
     : globalConfig;
@@ -352,24 +363,51 @@ export async function sdkQueryWithUsage(
   model: string | null;
   timedOut?: boolean;
 }> {
+  const timeout = opts.timeout ?? 60_000;
+  let model = opts.model || null;
+  if (timeout <= 0) return { text: null, model, usage: null, timedOut: true };
+
+  let provider: ReturnType<typeof getProviderById> | null = null;
+  let selected: ClaudeProviderConfig;
+  try {
+    provider = opts.providerConfig
+      ? null
+      : opts.providerId
+        ? getProviderById(opts.providerId)
+        : getGlobalProvider();
+    if (opts.providerId && !opts.providerConfig && !provider) {
+      return { text: null, model, usage: null };
+    }
+    selected =
+      opts.providerConfig ??
+      (provider ? providerToConfig(provider) : getClaudeProviderConfig());
+  } catch {
+    logger.warn('sdkQueryWithUsage failed');
+    return { text: null, model, usage: null };
+  }
+
+  if (selected.runner === 'agy') {
+    return agyQueryWithUsage(prompt, {
+      model:
+        opts.model ||
+        selected.roles?.smallFast ||
+        selected.anthropicModel ||
+        undefined,
+      effort: opts.effort,
+      agyProfileId: selected.agyProfileId,
+      customEnv: opts.customEnv ?? provider?.customEnv ?? {},
+      timeout,
+    });
+  }
+
   const lease = new CodexGatewayRunnerLease({ kind: 'sdk-query' });
   const controller = new AbortController();
   const assistant = new Map<string, AssistantUsage>();
   const stream: StreamUsage = { starts: 0 };
   let result: SDKResultMessage | undefined;
-  let model = opts.model || null;
   let dir: string | undefined;
 
   async function run() {
-    const provider = opts.providerConfig
-      ? null
-      : opts.providerId
-        ? getProviderById(opts.providerId)
-        : getGlobalProvider();
-    if (opts.providerId && !opts.providerConfig && !provider) return null;
-    const selected =
-      opts.providerConfig ??
-      (provider ? providerToConfig(provider) : getClaudeProviderConfig());
     model =
       opts.model ||
       selected.roles?.smallFast ||
@@ -422,8 +460,6 @@ export async function sdkQueryWithUsage(
       : null;
   }
 
-  const timeout = opts.timeout ?? 60_000;
-  if (timeout <= 0) return { text: null, model, usage: null, timedOut: true };
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<null>((resolve) => {

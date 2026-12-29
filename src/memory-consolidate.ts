@@ -1457,11 +1457,12 @@ async function runBoundModel(
     if (!hasWorkspaceEndpoint) {
       try {
         const globalBase = getClaudeProviderConfig();
-        // Never inherit the internal Codex subscription gateway for workspace-supplied
-        // Anthropic credentials; Codex gateway requires internal runner tokens.
+        // Never inherit the internal Codex subscription gateway or AGY runner
+        // for workspace-supplied Anthropic credentials.
         if (
           binding.source === 'workspace_env' &&
-          isCodexGatewayBaseUrl(globalBase.anthropicBaseUrl)
+          (isCodexGatewayBaseUrl(globalBase.anthropicBaseUrl) ||
+            globalBase.runner === 'agy')
         ) {
           baseConfig = emptyBaseConfig;
         } else {
@@ -1479,6 +1480,7 @@ async function runBoundModel(
     // 和普通会话一样合并专用字段，不把工作区 customEnv 传给宿主。
     const providerConfig = mergeClaudeEnvConfig(baseConfig, workspaceOverride);
     const hasEffectiveAuth = !!(
+      providerConfig.runner === 'agy' ||
       providerConfig.anthropicApiKey ||
       providerConfig.anthropicAuthToken ||
       providerConfig.claudeCodeOauthToken ||

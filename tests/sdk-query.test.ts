@@ -7,6 +7,7 @@ import {
 } from '../src/kaboo-pricing.js';
 
 const query = vi.hoisted(() => vi.fn());
+const agyQuery = vi.hoisted(() => vi.fn());
 const refresh = vi.hoisted(() => vi.fn());
 const warn = vi.hoisted(() => vi.fn());
 const providerConfig = vi.hoisted(() => ({
@@ -15,6 +16,9 @@ const providerConfig = vi.hoisted(() => ({
 }));
 
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query }));
+vi.mock('../src/agy-runner/query.js', () => ({
+  agyQueryWithUsage: agyQuery,
+}));
 vi.mock('../src/claude-oauth-refresh.js', () => ({
   refreshClaudeProviderOAuth: refresh,
 }));
@@ -58,6 +62,7 @@ function successfulConversation(result: string, isError = false) {
 
 beforeEach(() => {
   query.mockReset();
+  agyQuery.mockReset();
   refresh.mockReset();
   warn.mockReset();
   providerConfig.current = {
@@ -712,5 +717,60 @@ describe('sdkQueryWithUsage', () => {
     expect(env.ANTHROPIC_API_KEY).toMatch(/^hcgw_/);
     expect(resolveCodexGatewayToken(env.ANTHROPIC_API_KEY)).toBeNull();
     expect(fs.existsSync(env.CLAUDE_CONFIG_DIR)).toBe(false);
+  });
+
+  test('routes agy providers to agyQueryWithUsage instead of Claude SDK', async () => {
+    agyQuery.mockResolvedValueOnce({
+      text: '{"suggestions":[]}',
+      model: 'gemini-4-neon-low',
+      usage: {
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        reasoningTokens: 5,
+        costUSD: 0,
+        durationMs: 900,
+        numTurns: 1,
+        modelUsage: {
+          'gemini-4-neon-low': {
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            reasoningTokens: 5,
+            costUSD: 0,
+          },
+        },
+      },
+    });
+
+    const result = await sdkQueryWithUsage('consolidate memories', {
+      providerConfig: {
+        anthropicBaseUrl: '',
+        anthropicAuthToken: '',
+        anthropicApiKey: '',
+        claudeCodeOauthToken: '',
+        claudeOAuthCredentials: null,
+        anthropicModel: 'gemini-4-neon-medium',
+        roles: { smallFast: 'gemini-4-neon-low' },
+        runner: 'agy',
+        agyProfileId: 'profile_12345678',
+        updatedAt: null,
+      },
+      customEnv: { EXTRA_FLAG: '1' },
+      timeout: 30_000,
+    });
+
+    expect(query).not.toHaveBeenCalled();
+    expect(agyQuery).toHaveBeenCalledWith('consolidate memories', {
+      model: 'gemini-4-neon-low',
+      effort: undefined,
+      agyProfileId: 'profile_12345678',
+      customEnv: { EXTRA_FLAG: '1' },
+      timeout: 30_000,
+    });
+    expect(result.text).toBe('{"suggestions":[]}');
+    expect(result.model).toBe('gemini-4-neon-low');
   });
 });
