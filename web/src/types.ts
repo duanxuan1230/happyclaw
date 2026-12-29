@@ -1,5 +1,5 @@
 import type { ResolvedModelCapabilities } from './lib/model-providers';
-import type { WorkMode } from './work-items';
+import type { WorkItemOrigin, WorkMode } from './work-items';
 
 export type InteractionMode = 'assistant' | 'proactive';
 /**
@@ -198,6 +198,11 @@ export interface AgentProfileRuntimePolicy {
   mcp: {
     mode: 'inherit' | 'custom' | 'disabled';
     ids: string[];
+    /**
+     * The members of `ids` a run may start without: skipped with a warning
+     * while disabled or deleted. Omitted when every one is required.
+     */
+    optional_ids?: string[];
   };
   /** Absent when the Agent sets nothing about sub-agents. */
   subagents?: AgentSubagentPolicy | null;
@@ -485,6 +490,8 @@ export interface AgentInfo {
     /** A workspace's conversation from before sessions were all alike. */
     | 'legacy_main'
     | null;
+  /** Owner only: distinguishes team and delegated workers even after a task ends. */
+  work_item_origin?: WorkItemOrigin;
   /** Sessions an automation opened (fresh / persistent runs). */
   automation_id?: string | null;
   automation_name?: string | null;

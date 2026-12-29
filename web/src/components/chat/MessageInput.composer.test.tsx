@@ -120,6 +120,12 @@ import { useAuthStore } from '../../stores/auth';
 import { useChatStore, type QueuedFollowUp } from '../../stores/chat';
 import { useFileStore } from '../../stores/files';
 import { useShellStore } from '../../stores/shell';
+import { resetUserScopedStores } from '../../stores/user-scope';
+import {
+  draftDocFor,
+  readPersistedDraft,
+  writePersistedDraft,
+} from './composer/draftStorage';
 import { serializeEditorContent } from './composer/cindy/composerContentSerialization';
 import { plainTextToComposerDocument } from './composer/cindy/composerListDocument';
 import { useComposerDock, useDockOverlay } from './composer/composerDock';
@@ -839,6 +845,55 @@ describe('drafts across reloads', () => {
     expect(persisted()).toHaveLength(0);
   });
 
+  test('a rejected send after logout restores the original document only in its owner’s storage', async () => {
+    useAuthStore.setState({ user: { id: 'u1' } as never });
+    const pending = deferred<boolean>();
+    await render(
+      <MessageInput groupJid="web:g1" onSend={() => pending.promise} />,
+    );
+    await paste({ text: 'original draft '.repeat(500) });
+    const original = { text: text().trim(), doc: editor().getJSON() };
+    await keyDown('Enter');
+    expect(readPersistedDraft('u1', 'web:g1')).toBeNull();
+    await render(null);
+    resetUserScopedStores();
+    useAuthStore.setState({ user: { id: 'u2' } as never });
+    writePersistedDraft('u2', 'web:g1', 'new owner', { type: 'doc' });
+    await act(async () => pending.resolve(false));
+    expect(readPersistedDraft('u1', 'web:g1')).toEqual(original);
+    expect(readPersistedDraft('u2', 'web:g1')?.text).toBe('new owner');
+    expect(draftDocFor('web:g1', 'new owner')).toEqual({ type: 'doc' });
+    expect(useChatStore.getState().drafts).toEqual({});
+  });
+
+  test.each(['success', 'unconfirmed', 'edit', 'replace', 'delete'] as const)(
+    'late send settlement does not restore a superseded draft: %s',
+    async (action) => {
+      useAuthStore.setState({ user: { id: 'u1' } as never });
+      const pending = deferred<boolean | undefined>();
+      await render(
+        <MessageInput groupJid="web:g1" onSend={() => pending.promise} />,
+      );
+      await type('sent');
+      await keyDown('Enter');
+      if (action === 'edit') await type('later');
+      resetUserScopedStores();
+      await render(null);
+      if (action === 'replace' || action === 'delete') {
+        writePersistedDraft('u1', 'web:g1', 'new draft');
+        if (action === 'delete') writePersistedDraft('u1', 'web:g1', '');
+      }
+      await act(async () =>
+        pending.resolve(
+          action === 'unconfirmed' ? undefined : action === 'success',
+        ),
+      );
+      expect(readPersistedDraft('u1', 'web:g1')?.text).toBe(
+        action === 'replace' ? 'new draft' : undefined,
+      );
+    },
+  );
+
   test('drafts of another user are not restored', async () => {
     useAuthStore.setState({ user: { id: 'u1' } as never });
     await render(<MessageInput key="a" groupJid="web:g1" onSend={vi.fn()} />);
@@ -1284,6 +1339,24 @@ describe('recalling sent messages', () => {
     expect(text()).toBe('第一条');
   });
 
+  test('a failed send of recalled history does not become a draft after logout', async () => {
+    const pending = deferred<boolean>();
+    await render(
+      <MessageInput
+        groupJid="web:g1"
+        draftKey={KEY}
+        onSend={() => pending.promise}
+      />,
+    );
+    await keyDown('ArrowUp');
+    expect(text()).toBe('第二条');
+    await keyDown('Enter');
+    await render(null);
+    resetUserScopedStores();
+    await act(async () => pending.resolve(false));
+    expect(readPersistedDraft('u1', KEY)).toBeNull();
+  });
+
   test('a recalled message is not saved as a draft until it is edited', async () => {
     await render(
       <MessageInput
@@ -1510,7 +1583,7 @@ describe('palettes', () => {
   });
 });
 
-describe('queue on phones', () => {
+describe('queued follow-ups', () => {
   const queue: QueuedFollowUp[] = [1, 2, 3].map((n) => ({
     id: `q${n}`,
     chat_jid: 'web:g1',
@@ -1524,6 +1597,25 @@ describe('queue on phones', () => {
   }));
   const panel = () =>
     container!.querySelector('[data-testid="queued-follow-ups"]')!;
+  const editButton = (n: number) =>
+    panel().querySelector<HTMLButtonElement>(
+      `button[aria-label="编辑：排队 ${n}"]`,
+    )!;
+
+  async function editSecond() {
+    await act(async () => editButton(2).click());
+    const field = panel().querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="编辑排队消息"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        'value',
+      )!.set!.call(field, '排队 2（改过）');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return field;
+  }
 
   test('collapses to a summary and folds back when the keyboard opens', async () => {
     env.touch = true;
@@ -1580,6 +1672,95 @@ describe('queue on phones', () => {
     ).toHaveLength(3);
   });
 
+  test('a pending save owns the editor even through repeated shortcuts and Escape', async () => {
+    const pending = deferred<boolean>();
+    const onAction = vi
+      .fn(async () => true)
+      .mockReturnValueOnce(pending.promise);
+    await render(
+      <MessageInput
+        groupJid="web:g1"
+        onSend={vi.fn()}
+        isRunning
+        queuedFollowUps={queue}
+        onFollowUpAction={onAction}
+      />,
+    );
+    const field = await editSecond();
+    expect(editButton(1).disabled).toBe(true);
+    const press = (key: string) =>
+      field.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          ctrlKey: key === 'Enter',
+        }),
+      );
+    await act(async () => {
+      press('Enter');
+      press('Enter');
+    });
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onAction).toHaveBeenCalledWith(queue[1], 'edit', '排队 2（改过）');
+    expect(field.readOnly).toBe(true);
+    expect(editButton(1).disabled).toBe(true);
+    expect(
+      Array.from(panel().querySelectorAll('button')).find(
+        (button) => button.textContent === '取消',
+      )?.disabled,
+    ).toBe(true);
+    await act(async () => {
+      press('Escape');
+      editButton(1).click();
+    });
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe('排队 2（改过）');
+    await act(async () => pending.resolve(false));
+    expect(field.readOnly).toBe(false);
+    expect(field.value).toBe('排队 2（改过）');
+    expect(editButton(1).disabled).toBe(true);
+    await act(async () => {
+      press('Enter');
+    });
+    expect(onAction).toHaveBeenCalledTimes(2);
+    expect(field.isConnected).toBe(false);
+    expect(editButton(1).disabled).toBe(false);
+  });
+
+  test.each([true, false])(
+    'an item claimed mid-save recovers its edit only on failure (saved=%s)',
+    async (saved) => {
+      const pending = deferred<boolean>();
+      const view = (items: QueuedFollowUp[]) => (
+        <MessageInput
+          groupJid="web:g1"
+          onSend={vi.fn()}
+          isRunning
+          queuedFollowUps={items}
+          onFollowUpAction={() => pending.promise}
+        />
+      );
+      await render(view(queue));
+      await type('我的草稿');
+      const field = await editSecond();
+      await act(async () => {
+        field.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Enter',
+            bubbles: true,
+            metaKey: true,
+          }),
+        );
+      });
+      await render(view(queue.filter((item) => item.id !== 'q2')));
+      expect(editButton(1).disabled).toBe(true);
+      expect(text()).toBe('我的草稿');
+      await act(async () => pending.resolve(saved));
+      expect(editButton(1).disabled).toBe(false);
+      expect(text()).toBe(saved ? '我的草稿' : '我的草稿\n\n排队 2（改过）');
+    },
+  );
+
   test('an edit of an item the dispatcher claimed moves into the composer', async () => {
     const view = (items: QueuedFollowUp[], key = 'a') => (
       <MessageInput
@@ -1593,23 +1774,7 @@ describe('queue on phones', () => {
     );
     await render(view(queue));
     await type('我的草稿');
-    await act(async () => {
-      (
-        panel().querySelector(
-          'button[aria-label="编辑：排队 2"]',
-        ) as HTMLElement
-      ).click();
-    });
-    const field = panel().querySelector(
-      'textarea[aria-label="编辑排队消息"]',
-    ) as HTMLTextAreaElement;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(
-        HTMLTextAreaElement.prototype,
-        'value',
-      )!.set!.call(field, '排队 2（改过）');
-      field.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await editSecond();
 
     await render(view(queue.filter((item) => item.id !== 'q2')));
     expect(text()).toBe('我的草稿\n\n排队 2（改过）');

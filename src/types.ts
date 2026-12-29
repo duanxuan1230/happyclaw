@@ -1,4 +1,5 @@
 import type { StreamEvent, WorkflowRunSnapshot } from './stream-event.types.js';
+import type { WsResumeAck } from './ws-resume-buffer.js';
 
 /** A host directory, bound into the container (or mounted from its NFS export). */
 export interface HostDirectoryMount {
@@ -48,7 +49,8 @@ export type StorageSource = NfsStorageSource | CifsStorageSource;
 
 /**
  * Mount Allowlist - Security configuration for additional mounts
- * Stored at config/mount-allowlist.json in the project root.
+ * Stored at config/mount-allowlist.json in the project root, or at
+ * MOUNT_ALLOWLIST_PATH.
  */
 export interface MountAllowlist {
   // Directories that can be mounted into containers
@@ -71,6 +73,9 @@ export interface AllowedRoot {
   // Host directories under this root that sit on an NFS mount are mounted by
   // Docker straight from the export instead of bound (default false)
   nfsDirectMount?: boolean;
+  // Members (non-admin users) whose container workspaces may mount this root
+  // itself, not a directory below it. Administrators can mount any allowed root.
+  allowedUserIds?: string[];
 }
 
 export interface ContainerConfig {
@@ -454,6 +459,11 @@ export interface AgentProfileRuntimePolicy {
   mcp: {
     mode: 'inherit' | 'custom' | 'disabled';
     ids: string[];
+    /**
+     * The members of `ids` a run may start without: skipped with a warning
+     * while disabled or deleted. Omitted when every one is required.
+     */
+    optional_ids?: string[];
   };
   /** Sub-agents (Agent tool). Absent when none of it is set. */
   subagents?: AgentSubagentPolicy;
@@ -656,11 +666,25 @@ export type MessageFinalizationReason =
   | 'crash_recovery'
   | 'truncated';
 
-export interface MessageAttachment {
+export interface ImageMessageAttachment {
   type: 'image';
   data: string; // base64 编码的图片数据
   mimeType?: string; // 如 'image/png'、'image/jpeg'
 }
+
+export interface FileMessageAttachment {
+  type: 'file';
+  /** 工作区相对路径（POSIX 斜杠），供 /api/groups/:jid/files/download/:path 读取 */
+  path: string;
+  /** 展示与下载文件名 */
+  name: string;
+  /** 文件字节数 */
+  size?: number;
+  /** 文件位于独立 worktree 会话时记录会话 ID，供下载接口传 ?agentId= */
+  agentId?: string;
+}
+
+export type MessageAttachment = ImageMessageAttachment | FileMessageAttachment;
 
 export interface MessageCursor {
   timestamp: string;
@@ -829,7 +853,8 @@ export type AuthEventType =
   | 'mfa_recovery_codes_regenerated'
   | 'passkey_added'
   | 'passkey_removed'
-  | 'passkeys_revoked';
+  | 'passkeys_revoked'
+  | 'pair_code_issued';
 
 export interface AuthAuditLog {
   id: number;
@@ -1031,6 +1056,7 @@ export type WsMessageOut =
       prompt: string;
       resultSummary?: string;
       titleGenerating?: boolean;
+      sourceKind?: SubAgent['source_kind'];
       /** A /sw task: the session runtime JID that started it. */
       spawnedFromJid?: string;
       /** Present for a session that owns a git worktree. */
@@ -1055,6 +1081,7 @@ export type WsMessageOut =
       finishedAt: string;
       reason: RunFinishReason;
     }
+  | WsResumeAck
   | {
       type: 'active_run_snapshot';
       runs: ActiveRunSnapshot[];
@@ -1215,6 +1242,12 @@ export type WsMessageOut =
         activeHook?: { hookName: string; hookEvent: string } | null;
         turnId?: string;
       };
+    }
+  | {
+      type: 'background_tasks_updated';
+      chatJid: string;
+      agentId: string;
+      tasks: import('./background-tasks.js').PublicBackgroundTask[];
     };
 
 export type WsMessageIn =

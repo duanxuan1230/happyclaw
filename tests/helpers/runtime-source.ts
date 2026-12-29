@@ -103,6 +103,8 @@ function automationDefaults(): Record<string, unknown> {
     canDeleteAcknowledgedIpcSource,
     automationTurns: new automationLedger.AutomationTurnTracker(),
     coldImRouteHeld: false,
+    cleanShutdownExit: false,
+    acknowledgedAtStartup: new Set<string>(),
     rememberAutomationRuns: () => {},
     settleCurrentAutomationRun: () => {},
     UNSETTLED_RUN_OUTCOME: { status: 'interrupted', error: 'unsettled' },
@@ -127,7 +129,13 @@ function automationDefaults(): Record<string, unknown> {
     onTeamMessageStored: () => {},
     // Multi-task mode: no delegated work item, so nothing to keep or fail.
     isDelegatedReportInput: () => false,
+    isBlockedDelegatedWorker: () => false,
+    restoreCancelledWorkerAnswer: () => {},
+    getUsageLimitWait: () => null,
+    admitDelegatedWorkerInput: () => true,
+    admitWorkerBatch: () => true,
     failDelegatedWorkerRun: () => {},
+    endDelegatingRequests: () => {},
     // utils.ts reads config at import; tests mock config, so not imported.
     agentIdOfJid: (jid: string) =>
       jid.includes('#agent:') ? jid.split('#agent:')[1] || null : null,
@@ -137,6 +145,8 @@ function automationDefaults(): Record<string, unknown> {
     // the OOM counter.
     runningSubagentTasksByLane: new Map(),
     trackSubagentTaskEvent: () => {},
+    observeSessionBackgroundTaskStreamEvent: () => {},
+    finalizeSessionBackgroundTasksOnRunnerExit: () => {},
     nonSubagentTaskIds: new Set(),
     subagentTaskInputMessageId: () => '',
     activeIpcReplyTurnTrackers: new Map(),

@@ -8,6 +8,7 @@
  * the runs of a lane they reset.
  */
 import type {
+  AutomationDeliveredReply,
   AutomationRunOutcome,
   AutomationService,
 } from './automation-contract.js';
@@ -58,6 +59,12 @@ function rememberBounded(
   }
 }
 
+/** Block replay while channel accounts connect. The scheduler then settles
+ * these acknowledged runs using their durable receipts. */
+export function rememberRecoveredAutomationRun(runId: string): void {
+  rememberBounded(settledRuns, runId);
+}
+
 /** The run's input started executing in a turn (reported once). */
 export function noteAutomationRunStarted(runId: string): void {
   if (startedRuns.has(runId) || settledRuns.has(runId)) return;
@@ -85,7 +92,10 @@ export function settleAutomationRun(
   try {
     automationService?.runSink.onRunInputSettled(runId, outcome);
   } catch (err) {
-    logger.warn({ err, runId, outcome }, 'Automation run settle report failed');
+    logger.warn(
+      { err, runId, status: outcome.status },
+      'Automation run settle report failed',
+    );
   }
   return true;
 }
@@ -268,13 +278,17 @@ export function cancelAutomationInputs(
  * quiet run holds aside, and the final text the run records.
  */
 export class AutomationTurnTracker {
-  /** `onSettled` runs after any of this runner's runs settles. */
+  /** `onSettled` runs after any of this runner's runs settles, but a steered one. */
   constructor(private readonly onSettled?: () => void) {}
 
   private readonly runOfTurn = new Map<string, string>();
   private readonly settledTurns = new Set<string>();
   private readonly heldRoutes = new Map<string, string>();
   private readonly resultTexts = new Map<string, string>();
+  private readonly confirmedFinals = new Set<string>();
+  /** Keep an in-process fallback only when saving an ACK failed. */
+  private readonly unsavedReplies = new Map<string, AutomationDeliveredReply>();
+  private readonly silentTurns = new Set<string>();
 
   /** Remember the run among the inputs of `inputTurnId` and report it started. */
   remember(
@@ -316,6 +330,17 @@ export class AutomationTurnTracker {
     return null;
   }
 
+  /** The route `holdReplyRoute` set aside for the turn, if any. */
+  heldRouteOf(inputTurnId: string): string | null {
+    return this.heldRoutes.get(inputTurnId) ?? null;
+  }
+
+  /** The turn's run is unsettled and no quiet one (any more). */
+  runSpeaks(inputTurnId: string): boolean {
+    const runId = this.runOf(inputTurnId);
+    return runId !== null && !isAutomationRunSilenced(runId);
+  }
+
   /** The held route a run escalated mid-turn still owes its final answer. */
   takeEscalatedRoute(inputTurnId: string): string | null {
     const routeJid = this.heldRoutes.get(inputTurnId);
@@ -333,28 +358,100 @@ export class AutomationTurnTracker {
     }
   }
 
+  /** A direct answer stays delivered even if the chat is rebound before settlement. */
+  recordDelivery(inputTurnId: string, reply: AutomationDeliveredReply): void {
+    const runId = this.runOf(inputTurnId);
+    if (!runId) return;
+    if (reply.proactiveFinal !== undefined)
+      this.confirmedFinals.add(inputTurnId);
+    try {
+      automationService?.runSink.onRunDelivery(runId, reply);
+    } catch (err) {
+      // The user already received it. Never turn a store failure into a
+      // negative tool result that could repeat the physical send.
+      logger.warn({ err, runId }, 'Saving an automation reply receipt failed');
+      this.unsavedReplies.set(inputTurnId, reply);
+    }
+  }
+
+  /**
+   * The turn's final was nothing but `<internal>` blocks: the agent chose to
+   * say nothing, so its run succeeds as a quiet one.
+   */
+  markSilent(inputTurnId: string): void {
+    if (this.runOfTurn.has(inputTurnId)) this.silentTurns.add(inputTurnId);
+  }
+
+  hasConfirmedFinal(inputTurnId: string): boolean {
+    return this.confirmedFinals.has(inputTurnId);
+  }
+
   /** The input went back to the queue (usage-limit wait): not settled here. */
   forget(inputTurnId: string): void {
     this.runOfTurn.delete(inputTurnId);
     this.heldRoutes.delete(inputTurnId);
     this.resultTexts.delete(inputTurnId);
+    this.unsavedReplies.delete(inputTurnId);
+    this.confirmedFinals.delete(inputTurnId);
+    this.silentTurns.delete(inputTurnId);
   }
 
   settle(inputTurnId: string, outcome: AutomationRunOutcome): void {
+    if (this.end(inputTurnId, outcome)) this.onSettled?.();
+  }
+
+  /** Whether the turn still carried a run to end. */
+  private end(inputTurnId: string, outcome: AutomationRunOutcome): boolean {
     const runId = this.runOfTurn.get(inputTurnId);
-    if (!runId) return;
+    if (!runId) return false;
     this.forget(inputTurnId);
     this.settledTurns.add(inputTurnId);
     settleAutomationRun(runId, outcome);
-    this.onSettled?.();
+    return true;
   }
 
   /** The turn completed healthily: its run succeeds with the recorded text. */
   settleSuccess(inputTurnId: string): void {
+    const deliveredReply = this.unsavedReplies.get(inputTurnId);
     this.settle(inputTurnId, {
       status: 'success',
       resultText: this.resultTexts.get(inputTurnId) ?? null,
+      ...(deliveredReply && { deliveredReply }),
+      ...(this.silentTurns.has(inputTurnId) && { silent: true }),
     });
+  }
+
+  /**
+   * The runner dropped the turn of `output` for a steer or an explicit stop.
+   * That turn sends no terminal output, so its run ends now: left to the exit
+   * of the warm runner, it would cost the automation every fire until then.
+   * The receipts name the inputs dropped with it; an input still waiting is
+   * not among them and keeps its run. A steer does not release the runner:
+   * the message that took over is its next turn.
+   */
+  settleInterrupted(
+    output: {
+      inputTurnId?: string;
+      ipcReceipts?: ReadonlyArray<{ deliveryId: string }>;
+    },
+    coldStartInputTurnId: string,
+    by: 'steer' | 'stop',
+  ): void {
+    const inputTurnIds = new Set(
+      output.ipcReceipts?.map((receipt) => receipt.deliveryId),
+    );
+    if (output.inputTurnId) inputTurnIds.add(output.inputTurnId);
+    if (inputTurnIds.size === 0) inputTurnIds.add(coldStartInputTurnId);
+    for (const inputTurnId of inputTurnIds) {
+      if (by === 'stop') {
+        this.settle(inputTurnId, { status: 'cancelled', reason: 'break' });
+      } else {
+        this.end(inputTurnId, {
+          status: 'interrupted',
+          error: '运行被插话中断',
+        });
+      }
+    }
   }
 
   /**

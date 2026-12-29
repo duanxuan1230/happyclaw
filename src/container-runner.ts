@@ -28,6 +28,7 @@ import {
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_NO_PROXY,
   DATA_DIR,
+  MOUNT_ALLOWLIST_PATH,
   TIMEZONE,
   type ContainerProxyConfig,
 } from './config.js';
@@ -68,11 +69,13 @@ import {
 } from './agent-runner-build.js';
 import {
   AdditionalMountValidationError,
+  additionalMountVolumes,
+  assertMountTargetsNotLinked,
   loadMountAllowlist,
   parseContainerConfig,
-  validateAdditionalMounts,
+  validateOwnerAdditionalMounts,
+  type ValidatedAdditionalMount,
 } from './mount-security.js';
-import { canExecuteOnHost } from './host-execution-policy.js';
 import {
   buildContainerEnvLines,
   clearInheritedClaudeProviderEnv,
@@ -234,10 +237,13 @@ import {
   type DockerOAuthReconcileOutcome,
 } from './docker-oauth-credentials.js';
 import {
+  claudeOAuthRotatedOnHostSince,
   isClaudeOAuthRefreshDue,
   refreshClaudeProviderOAuth,
+  trackLiveClaudeOAuthRunner,
   type ClaudeOAuthRefreshOutcome,
 } from './claude-oauth-refresh.js';
+import type { LiveClaudeOAuthRunner } from './claude-oauth-live-runners.js';
 import {
   resolveHostSkillPolicy,
   type HostSkillPolicy,
@@ -878,6 +884,37 @@ export function applyCodexGatewayVerdict(
   }
 }
 
+/** Claude Code's words for a refused or unrefreshable OAuth credential. */
+const CLAUDE_AUTH_FAILURE_TEXT = /\b401\b|authenticat|\boauth\b|\/login\b/i;
+
+/**
+ * A host runner refused for its credential after the host rotated that
+ * provider mid-run was not judging the account: it held the access token the
+ * rotation retired, and lost the race to the hand-off of the new one (see
+ * claude-oauth-live-runners.ts). Its input gets the one same-connection replay
+ * of a transient failure, on a fresh runner that starts from the rotation.
+ * Exported for tests.
+ */
+export function applyHostOAuthRotationVerdict(
+  output: ContainerOutput,
+  providerId: string | null,
+  credentialsReadAt: number | null,
+): boolean {
+  if (
+    !output.providerFailure ||
+    !providerId ||
+    credentialsReadAt === null ||
+    resolveProviderFailureClass(output) !== 'account' ||
+    output.providerRateLimitResetsAt !== undefined ||
+    !CLAUDE_AUTH_FAILURE_TEXT.test(output.providerErrorText ?? '') ||
+    !claudeOAuthRotatedOnHostSince(providerId, credentialsReadAt)
+  ) {
+    return false;
+  }
+  output.providerFailureClass = 'transient';
+  return true;
+}
+
 /** Host-process replay budget; each transient retry runs a fresh runner. */
 const transientRetries = new TransientRetryLedger();
 
@@ -1292,6 +1329,7 @@ function resolveAgentProfileMcpPolicy(
   agentProfile?: RunnerAgentProfile,
 ): {
   servers: Record<string, Record<string, unknown>>;
+  skipped: string[];
   replaceMcpServers: boolean;
 } {
   const policy = agentProfile?.runtimePolicy?.mcp;
@@ -1306,8 +1344,15 @@ function resolveAgentProfileMcpPolicy(
       `agent_profile_unavailable: AgentProfile ${agentProfile?.id ?? 'unknown'} requires unavailable MCP server(s): ${resolved.missing.join(', ')}`,
     );
   }
+  if (resolved.skipped.length > 0) {
+    logger.warn(
+      { agentProfileId: agentProfile?.id, skippedMcp: resolved.skipped },
+      'Optional MCP servers are disabled or missing; running without them',
+    );
+  }
   return {
     servers: resolved.servers,
+    skipped: resolved.skipped,
     replaceMcpServers: policy?.mode !== 'inherit',
   };
 }
@@ -1317,7 +1362,11 @@ function resolveRuntimeMcpServers(
   agentProfile?: RunnerAgentProfile,
   /** The run's project root; see resolveWorkspaceProjectRoot. */
   workspaceDir = workspaceDirOf(group.folder),
-): Record<string, Record<string, unknown>> {
+): {
+  servers: Record<string, Record<string, unknown>>;
+  /** For the run's context audit, shown with the Agent's latest real run. */
+  warnings: string[];
+} {
   const managedLayers = group.created_by
     ? loadManagedMcpLayers(group.created_by, {
         allowAdminOnlySystemMcp: ownerCanUseAdminOnlySystemMcp(
@@ -1325,16 +1374,22 @@ function resolveRuntimeMcpServers(
         ),
       })
     : { system: {}, user: {}, restrictedSystemIds: [] };
-  const managed = resolveAgentProfileMcpPolicy(
+  const { servers: managed, skipped } = resolveAgentProfileMcpPolicy(
     managedLayers,
     agentProfile,
-  ).servers;
+  );
   const context = loadClaudeContextMcpServers({
     workspaceDir,
     externalClaudeDir: getEffectiveExternalDir(),
     includeHostClaudeContext: shouldIncludeHostClaudeContext(agentProfile),
   });
-  return mergeMcpServerLayers(context, managed);
+  return {
+    servers: mergeMcpServerLayers(context, managed),
+    warnings:
+      skipped.length > 0
+        ? [`可选 MCP 已停用或不存在，本次运行已跳过：${skipped.join('、')}`]
+        : [],
+  };
 }
 
 function buildRuntimeMcpManifest(
@@ -2344,21 +2399,6 @@ function prepareVolumeMounts(
   }
   const configuredAdditionalMounts =
     parsedContainerConfig.config?.additionalMounts;
-  if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
-    let currentOwner;
-    try {
-      currentOwner = group.created_by
-        ? getUserById(group.created_by)
-        : undefined;
-    } catch {
-      currentOwner = undefined;
-    }
-    if (!canExecuteOnHost(currentOwner)) {
-      throw new Error(
-        'Host directory mounts require a currently active administrator owner',
-      );
-    }
-  }
 
   const mounts: VolumeMount[] = [];
   let feishuCliBinding: FeishuCliRuntimeBinding | null = null;
@@ -2397,7 +2437,8 @@ function prepareVolumeMounts(
     agentProfile,
   );
   const pluginSkills = ownerId ? prepareHostPlugins(ownerId) : [];
-  const runtimeMcpServers = resolveRuntimeMcpServers(group, agentProfile);
+  const { servers: runtimeMcpServers, warnings: mcpWarnings } =
+    resolveRuntimeMcpServers(group, agentProfile);
   const claudeContextPlan = buildClaudeContextPlan({
     executionMode: 'container',
     group,
@@ -2413,6 +2454,7 @@ function prepareVolumeMounts(
     managedSkillPolicy: agentProfile?.runtimePolicy?.skills,
     pluginSkillLayers: pluginSkillLayers(pluginSkills),
   });
+  claudeContextPlan.audit.warnings.push(...mcpWarnings);
   syncHostClaudeContext(claudeContextPlan, groupSessionsDir, {
     materializeLinks: false,
   });
@@ -2787,14 +2829,20 @@ function prepareVolumeMounts(
     readonly: false,
   });
 
-  // Additional mounts validated against external allowlist (tamper-proof from containers)
+  // Additional mounts validated against external allowlist (tamper-proof from containers).
+  // Checked last: from here to the docker spawn nothing yields, so the checked
+  // paths and the owner's rights have the least time to change.
   if (configuredAdditionalMounts && configuredAdditionalMounts.length > 0) {
-    const validatedMounts = validateAdditionalMounts(
+    const owner = ownerId ? getUserById(ownerId) : undefined;
+    const validated = validateOwnerAdditionalMounts(
       configuredAdditionalMounts,
-      group.name,
-      group.is_home === true,
+      group,
+      owner,
     );
-    mounts.push(...withHostNfsSources(validatedMounts));
+    if (owner?.role !== 'admin') {
+      assertMountTargetsNotLinked(extraDir, validated);
+    }
+    mounts.push(...withHostNfsSources(additionalMountVolumes(validated)));
   }
 
   return {
@@ -2879,12 +2927,12 @@ export async function ensureGroupStorageVolumes(
   const configured = parseContainerConfig(group.containerConfig).config
     ?.additionalMounts;
   if (!configured?.some(isStorageSourceMount)) return names;
-  let validated: VolumeMount[];
+  let validated: ValidatedAdditionalMount[];
   try {
-    validated = validateAdditionalMounts(
+    validated = validateOwnerAdditionalMounts(
       configured,
-      group.name,
-      group.is_home === true,
+      group,
+      group.created_by ? getUserById(group.created_by) : undefined,
     );
   } catch {
     return names;
@@ -4490,7 +4538,7 @@ export async function runHostAgent(
 
       if (!allowed) {
         return hostModeSetupError(
-          `工作目录 ${allowlistTarget} 不在允许的根目录下，请检查 mount-allowlist.json`,
+          `工作目录 ${allowlistTarget} 不在允许的根目录下，请检查 ${MOUNT_ALLOWLIST_PATH}`,
         );
       }
     }
@@ -4547,11 +4595,9 @@ export async function runHostAgent(
     hostClaudeContextSync.claudeMdStatus;
   hostClaudeContextPlan.audit.warnings = hostClaudeContextSync.warnings;
   const settingsFile = path.join(groupSessionsDir, 'settings.json');
-  const hostMcpServers = resolveRuntimeMcpServers(
-    group,
-    input.agentProfile,
-    groupDir,
-  );
+  const { servers: hostMcpServers, warnings: hostMcpWarnings } =
+    resolveRuntimeMcpServers(group, input.agentProfile, groupDir);
+  hostClaudeContextPlan.audit.warnings.push(...hostMcpWarnings);
   ensureSettingsJson(settingsFile, hostMcpServers, {
     replaceMcpServers: true,
     baseSettings: loadHostClaudeSettings(hostClaudeContextPlan),
@@ -4574,6 +4620,10 @@ export async function runHostAgent(
   // Otherwise disabled/custom MCP can inherit servers from an earlier wrapper
   // environment even when this run intentionally resolves to an empty set.
   delete hostEnv['HAPPYCLAW_USER_MCP_SERVERS_JSON'];
+  // A different checkout's maintenance command must not target the server.
+  // Explicit workspace overrides are applied below, after inherited values.
+  delete hostEnv['HAPPYCLAW_DATA_DIR'];
+  delete hostEnv['RUNTIME_DATA_DIR'];
   // Provider selection is authoritative. Do not let API settings inherited
   // from the HappyClaw parent process leak into a host-mode child after the
   // user switches providers (especially third-party -> official OAuth).
@@ -4597,6 +4647,9 @@ export async function runHostAgent(
     input.agentId,
     input.agentProfile?.modelConfigId,
   );
+  // Credentials are read from here on: a host rotation at or after this
+  // instant is one this runner may not have been launched with.
+  const hostOAuthReadAt = Date.now();
   const containerOverride = getContainerEnvConfig(group.folder);
   const hostPoolResult = trySelectPoolProvider(
     group.folder,
@@ -4619,6 +4672,10 @@ export async function runHostAgent(
   let hostProviderFailureMaintenance = false;
   let hostHealthyInputTurnCompleted = false;
   let hostOauthLaunch: OAuthLaunchSnapshot | null = null;
+  /** Set when this runner holds the selected provider's OAuth credential. */
+  let hostOAuthLiveRunner: LiveClaudeOAuthRunner | null = null;
+  let hostOAuthLaunchCredentials: ClaudeOAuthCredentials | null = null;
+  let hostOAuthRotationReported = false;
   input = prepareLaunchInput(input, hostPoolResult);
 
   const workspaceMemoryCapabilityScope: WorkspaceMemoryCapabilityScope = {
@@ -4695,15 +4752,27 @@ export async function runHostAgent(
     }
 
     const mergedConfig = mergeClaudeEnvConfig(globalConfig, containerOverride);
+    // The official API-key mode is the one non-OAuth launch with no custom
+    // endpoint. Claude Code falls back to the session credential file when its
+    // Keychain item is missing, so both stores must be cleared before spawn.
+    // Workspace auth and custom endpoints keep their existing strict cleanup
+    // semantics; only a pure global official API-key launch opts into the
+    // conservative harvest-failure preservation policy.
+    const pureOfficialApiKeyLaunch =
+      !mergedConfig.anthropicBaseUrl &&
+      !hasExplicitWorkspaceClaudeAuth(containerOverride) &&
+      Boolean(hostEnv['ANTHROPIC_API_KEY']?.trim()) &&
+      !mergedConfig.claudeOAuthCredentials &&
+      !mergedConfig.claudeCodeOauthToken;
     const clearSessionOAuth =
       !!mergedConfig.anthropicBaseUrl ||
-      hasExplicitWorkspaceClaudeAuth(containerOverride);
+      hasExplicitWorkspaceClaudeAuth(containerOverride) ||
+      pureOfficialApiKeyLaunch;
 
-    // Host runners reconcile the Keychain only at spawn. When this spawn hands
-    // the item to another owner (or removes OAuth on a non-OAuth override),
-    // adopt the previous Provider's pending SDK refresh first (CAS on that
-    // Provider's stored credential). Do not project into the previous owner's
-    // session .credentials.json.
+    // When this spawn hands the Keychain item to another owner (or removes
+    // OAuth on a non-OAuth override), adopt the previous Provider's pending SDK
+    // refresh first (CAS on that Provider's stored credential). Do not project
+    // into the previous owner's session .credentials.json.
     const hostKeychainPreviousOwnerHarvest = {
       loadProviderCredentials: (providerId: string) => {
         const provider = getProviders().find(
@@ -4713,6 +4782,10 @@ export async function runHostAgent(
           ? buildClaudeAiOauthPayload(providerToConfig(provider))
           : null;
       },
+      providerOAuthGrantIdIfCurrent: (
+        providerId: string,
+        expected: ClaudeOAuthCredentials,
+      ) => providerOAuthGrantIdIfCurrent(providerId, expected),
       persistProviderRefresh: (
         providerId: string,
         expected: ClaudeOAuthCredentials,
@@ -4754,14 +4827,26 @@ export async function runHostAgent(
           hostSelectedProfileId ??
             workspaceRuntimeCredentialOwnerId(group.folder),
           hostKeychainPreviousOwnerHarvest,
+          pureOfficialApiKeyLaunch
+            ? { preserveOnHarvestFailure: true }
+            : undefined,
         );
       } catch (err) {
-        logger.error(
+        if (!pureOfficialApiKeyLaunch) {
+          logger.error(
+            { folder: group.folder, err },
+            'Failed to remove macOS Keychain OAuth for workspace provider',
+          );
+          return hostModeSetupError(
+            '无法清理 macOS Keychain OAuth 凭据，已阻止启动',
+          );
+        }
+        // Requests use the API key whatever the Keychain holds, and nothing is
+        // removed before the previous owner has it: a sign-in left in the item
+        // stays there for that connection's next launch to reconcile.
+        logger.warn(
           { folder: group.folder, err },
-          'Failed to remove macOS Keychain OAuth for workspace provider',
-        );
-        return hostModeSetupError(
-          '无法清理 macOS Keychain OAuth 凭据，已阻止第三方模型启动',
+          'Failed to clean up macOS Keychain OAuth; starting on the official API key anyway',
         );
       }
     }
@@ -4834,6 +4919,19 @@ export async function runHostAgent(
           credentialsFilePath: path.join(groupSessionsDir, '.credentials.json'),
           launchCredentials: effectiveOauth,
         };
+      }
+      // While it runs, a host rotation of this provider is written into the
+      // same two stores (claude-oauth-live-runners.ts). Not for a workspace's
+      // own OAuth credential: the provider's rotation is not its credential.
+      if (hostSelectedProfileId && !containerOverride.claudeOAuthCredentials) {
+        hostOAuthLiveRunner = {
+          providerId: hostSelectedProfileId,
+          configDir: resolvedSessionsDir,
+          sessionDir: groupSessionsDir,
+          folder: group.folder,
+          agentId: input.agentId ?? null,
+        };
+        hostOAuthLaunchCredentials = effectiveOauth;
       }
     }
 
@@ -5043,6 +5141,29 @@ export async function runHostAgent(
 
       const processId = `host-${group.folder}-${Date.now()}`;
       onProcess(proc, processId, hostSelectedProfileId);
+      const releaseLiveOAuthRunner = hostOAuthLiveRunner
+        ? trackLiveClaudeOAuthRunner(
+            hostOAuthLiveRunner,
+            hostOAuthLaunchCredentials ?? undefined,
+          )
+        : () => {};
+      const applyOAuthRotationVerdict = (output: ContainerOutput): void => {
+        if (
+          !applyHostOAuthRotationVerdict(
+            output,
+            hostSelectedProfileId,
+            hostOAuthLiveRunner ? hostOAuthReadAt : null,
+          ) ||
+          hostOAuthRotationReported
+        ) {
+          return;
+        }
+        hostOAuthRotationReported = true;
+        logger.warn(
+          { group: group.name, processId, providerId: hostSelectedProfileId },
+          'Claude OAuth refused after a host credential rotation during the run; replaying the input once',
+        );
+      };
 
       const stdoutState = createStdoutParserState();
       const stderrState = createStderrState();
@@ -5233,6 +5354,7 @@ export async function runHostAgent(
           );
         }
         if (output.providerFailure) {
+          applyOAuthRotationVerdict(output);
           const terminal = await settleProviderFailure(
             output,
             hostSelectedProfileId,
@@ -5277,6 +5399,7 @@ export async function runHostAgent(
       proc.on('close', (code, signal) => {
         clearTimeout(timeout);
         if (killTimer) clearTimeout(killTimer);
+        releaseLiveOAuthRunner();
         // Reap browser daemons without killing unrelated Agent-authored
         // background jobs that intentionally outlive this turn.
         if (proc.pid) cleanupHostBrowserResources(proc.pid);
@@ -5320,6 +5443,7 @@ export async function runHostAgent(
 
       proc.on('error', (err) => {
         clearTimeout(timeout);
+        releaseLiveOAuthRunner();
         logger.error(
           { group: group.name, processId, error: err },
           'Host agent spawn error',
@@ -5333,6 +5457,11 @@ export async function runHostAgent(
     });
 
     applyCodexGatewayVerdict(hostResult, codexGatewayLease);
+    applyHostOAuthRotationVerdict(
+      hostResult,
+      hostSelectedProfileId,
+      hostOAuthLiveRunner ? hostOAuthReadAt : null,
+    );
     if (hostProviderFailureMaintenance) {
       return {
         ...hostResult,

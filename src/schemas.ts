@@ -146,6 +146,7 @@ const AutomationDraftFields = {
   schedule: AutomationScheduleSchema,
   endAt: z.string().max(64).nullable().optional(),
   silentWhenIdle: z.boolean().optional(),
+  noticeFullText: z.boolean().optional(),
   preRunCheck: AutomationPreRunCheckSchema.nullable().optional(),
   scriptCommand: z
     .string()
@@ -488,6 +489,7 @@ export const AgentProfileRuntimePolicySchema = z
       .object({
         mode: AgentProfileRuntimePolicyModeSchema.optional(),
         ids: z.array(McpPolicyReferenceSchema).max(100).optional(),
+        optional_ids: z.array(McpPolicyReferenceSchema).max(100).optional(),
       })
       .optional(),
     subagents: AgentSubagentPolicySchema.nullable().optional(),
@@ -790,6 +792,69 @@ export const WorkspaceMemoryProposalAnswerSchema = z
   })
   .strict();
 
+const consolidationFields = {
+  category: z.enum(['duplicate', 'conflict', 'outdated']),
+  action: z.enum(['update', 'merge', 'forget']),
+  proposedItem: z
+    .object({
+      kind: WorkspaceMemoryKindSchema,
+      title: WorkspaceMemoryValueFields.title.unwrap(),
+      content: WorkspaceMemoryValueFields.content,
+    })
+    .strict()
+    .nullable(),
+};
+const consolidationReason = z.string().trim().min(1).max(1000);
+const consolidationId = z.string().trim().min(1).max(128);
+export const WorkspaceMemoryConsolidateSuggestionSchema = z
+  .object({
+    ...consolidationFields,
+    reason: consolidationReason,
+    sources: z.array(consolidationId).min(1).max(200),
+  })
+  .strict();
+
+export const WorkspaceMemoryConsolidateOperationSchema = z
+  .object({
+    ...consolidationFields,
+    id: consolidationId.optional(),
+    reason: consolidationReason.optional(),
+    sources: z
+      .array(
+        z
+          .object({
+            itemId: consolidationId,
+            expectedRevision: z.number().int().positive().safe(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(200),
+  })
+  .strict()
+  .refine(
+    ({ category, action, sources, proposedItem }) =>
+      !(category === 'duplicate' && action === 'update') &&
+      !(category === 'conflict' && action === 'forget') &&
+      !(category === 'outdated' && action === 'merge') &&
+      (action === 'forget') === (proposedItem === null) &&
+      (action === 'merge' ? sources.length >= 2 : sources.length === 1) &&
+      new Set(sources.map((s) => s.itemId)).size === sources.length,
+    'Invalid consolidation operation',
+  );
+export const WorkspaceMemoryConsolidateApplySchema = z
+  .object({
+    operations: z
+      .array(WorkspaceMemoryConsolidateOperationSchema)
+      .min(1)
+      .max(50),
+  })
+  .strict();
+
+export const WorkspaceMemoryConsolidateUndoSchema = z
+  .object({ undoId: z.string().uuid() })
+  .strict();
+
 export const WorkspaceMemoryListQuerySchema = z
   .object({
     status: WorkspaceMemoryStatusSchema.optional(),
@@ -851,6 +916,8 @@ export const GroupPatchSchema = z.object({
   interaction_mode: InteractionModeSchema.optional(),
   process_visibility: ProcessVisibilitySchema.optional(),
   work_mode: WorkModeSchema.optional(),
+  /** Administrators only, for any owner's container workspace; sent alone. */
+  additional_mounts: z.array(AdditionalMountCreateSchema).max(8).optional(),
 });
 
 export const LoginSchema = z.object({
@@ -898,6 +965,8 @@ export const SystemSettingsSchema = z
     loginLockoutMinutes: z.number().int().min(1).max(1440).optional(),
     fallbackModel: z.string().max(64).optional(),
     allowMemberGuests: z.boolean().optional(),
+    turnTraceRetentionDays: z.number().int().min(0).max(3650).optional(),
+    endedSessionRetentionDays: z.number().int().min(0).max(3650).optional(),
   })
   .strict();
 
@@ -991,6 +1060,26 @@ export const TwoFactorEnableSchema = TwoFactorDisableSchema;
 export const PasskeyReauthSchema = z.object({
   password: z.string().min(1).max(256),
   code: SecondFactorCodeSchema.optional(),
+});
+
+/**
+ * Minting a pairing code: the same proof as adding a passkey. `base_path` is
+ * where the page is served from when the site lives under a sub-path.
+ */
+export const PairCodeCreateSchema = PasskeyReauthSchema.extend({
+  base_path: z
+    .string()
+    .max(256)
+    .regex(/^\/[\w.~/-]*$/)
+    .optional(),
+});
+
+export const PairCodeRedeemSchema = z.object({
+  code: z.string().trim().min(16).max(128),
+  device_name: z
+    .string()
+    .transform((name) => name.trim().slice(0, 80))
+    .nullish(),
 });
 
 export const ChangePasswordSchema = z.object({

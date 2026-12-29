@@ -33,7 +33,11 @@ import {
   withTeamInputAttachment,
   type TeamInputItem,
 } from './team-gate.js';
-import type { ChannelTurnContext, NewMessage } from './types.js';
+import type {
+  ChannelTurnContext,
+  NewMessage,
+  QueuedFollowUp,
+} from './types.js';
 import type { WorkItemWsEvent } from './work-items.js';
 
 /** Where a team reply is posted: quoted under one message of the group. */
@@ -59,14 +63,28 @@ export type TeamReplyOutcome =
   | { ok: false; error: string; retryable: boolean };
 
 export interface WorkItemRuntimeHooks {
-  /** Admit a stored input like an inbound follow-up in `queue` mode. */
+  /**
+   * Admit a stored input like an inbound follow-up: `queue` (the default)
+   * waits for the current turn, `steer` interrupts it and runs next.
+   */
   admitInput(input: {
     laneJid: string;
     messageId: string;
     sourceJid: string;
-  }): 'started' | 'queued';
+    mode?: 'queue' | 'steer';
+  }): 'started' | 'queued' | 'steered';
   /** Start processing an idle Runtime Session. */
   wake(workspaceJid: string, agentId: string): void;
+  /** Dispatch the durable queue of a worker that got a slot back. */
+  resumeWorker(laneJid: string): void;
+  /** Within the stop transaction: withdraw released inputs past the pull cursor. */
+  cancelReleasedWorkerAnswers(laneJid: string): void;
+  /** Announce a queued input withdrawn atomically with its item's end. */
+  workerAnswerCancelled(
+    laneJid: string,
+    item: QueuedFollowUp,
+    at: string,
+  ): void;
   broadcastNewMessage(laneJid: string, message: NewMessage): void;
   /** Retire a lane's warm runner after its current turn. */
   drainLane(laneJid: string): void;
@@ -110,7 +128,8 @@ const TEAM_INPUT_SENDER_NAME = 'HappyClaw';
 /**
  * Store and admit an input the host composed for a team lane. The id is
  * fixed by the caller and an input already stored is left alone, so a replay
- * never moves it behind the lane's cursor to run a second time.
+ * never moves it behind the lane's cursor to run a second time. Returns how
+ * it was admitted, null when it was stored already.
  */
 export function injectTeamInput(input: {
   workspaceJid: string;
@@ -128,10 +147,14 @@ export function injectTeamInput(input: {
   senderName?: string;
   /** A copy of a group message keeps its provider context (quotes, forwards). */
   channelContext?: ChannelTurnContext | null;
-}): boolean {
+  /** `steer`: interrupt the lane's current turn so this input runs next. */
+  mode?: 'queue' | 'steer';
+  /** After storage, a blocked worker must regain capacity before admission. */
+  admitWorkerInput?: (laneJid: string, messageId: string) => boolean;
+}): 'started' | 'queued' | 'steered' | null {
   const runtime = getWorkItemRuntimeHooks();
   const laneJid = laneJidOf(input.workspaceJid, input.agentId);
-  if (getMessage(laneJid, input.messageId)) return false;
+  if (getMessage(laneJid, input.messageId)) return null;
   const sourceJid = input.sourceJid ?? laneJid;
   const attachments = withTeamInputAttachment(null, {
     type: TEAM_INPUT_ATTACHMENT_TYPE,
@@ -164,16 +187,26 @@ export function injectTeamInput(input: {
       meta: { sourceKind: 'work_item_input' },
     },
   );
-  const disposition = runtime.admitInput({
-    laneJid,
-    messageId: row.id,
-    sourceJid,
-  });
+  const parked = input.admitWorkerInput?.(laneJid, row.id) === false;
+  const disposition = parked
+    ? 'queued'
+    : runtime.admitInput({
+        laneJid,
+        messageId: row.id,
+        sourceJid,
+        ...(input.mode ? { mode: input.mode } : {}),
+      });
   // The header is for the agent: the Web shows the content alone.
-  runtime.broadcastNewMessage(laneJid, { ...row, attachments: undefined });
+  runtime.broadcastNewMessage(laneJid, {
+    ...row,
+    attachments: undefined,
+    ...(parked
+      ? { delivery_status: 'queued', delivery_mode: input.mode ?? 'queue' }
+      : {}),
+  });
   if (disposition === 'started')
     runtime.wake(input.workspaceJid, input.agentId);
-  return true;
+  return disposition;
 }
 
 // ── Replies in the group, one chat at a time ───────────────────────────

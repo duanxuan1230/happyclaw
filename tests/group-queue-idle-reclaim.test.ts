@@ -86,6 +86,21 @@ describe('reclaiming idle warm container runners', () => {
     expect(queue.getStatus().activeContainerCount).toBe(1);
   });
 
+  test('only a ready runner checks capacity, before committing the reservation', async () => {
+    const { queue, idle } = harness();
+    const lane = 'web:a#agent:s';
+    const blocked = vi.fn(() => true);
+    expect(queue.reserveNextQuery(lane, blocked)).toBeNull();
+    expect(blocked).not.toHaveBeenCalled();
+    await idle(lane);
+    expect(queue.reserveNextQuery(lane, blocked)).toBeNull();
+    expect(blocked).toHaveBeenCalledExactlyOnceWith(lane);
+    blocked.mockReturnValue(false);
+    expect(queue.reserveNextQuery(lane, blocked)).not.toBeNull();
+    expect(queue.reserveNextQuery(lane, blocked)).toBeNull();
+    expect(blocked).toHaveBeenCalledTimes(2);
+  });
+
   test('a runner stays reclaimable after its idle follow-up check finds nothing', async () => {
     const { queue, started, closed, enqueue, idle } = harness();
     await idle('web:a#agent:s');
@@ -296,6 +311,28 @@ describe('deferring a mutation stop to the end of the current query', () => {
     await tick();
     expect(settled).toEqual(['web:self#agent:s']);
     expect(queue.getStatus().activeContainerCount).toBe(0);
+  });
+
+  test('a stop that revokes access does not wait for the query to end', async () => {
+    const { queue, closed, exits, enqueue } = harness();
+    enqueue('web:self#agent:s');
+    await tick();
+    const token = queue.pauseGroupsForMutation(['web:self#agent:s']);
+    await queue.deferStopsToQueryEnd(
+      'web:self#agent:s',
+      () => {},
+      async () => {
+        await queue.stopGroup('web:self', {
+          force: true,
+          preserveQueuedWork: true,
+          revokesAccess: true,
+        });
+      },
+    );
+    expect(closed).toHaveBeenCalledWith('web:self#agent:s');
+    expect(exits.has('web:self#agent:s')).toBe(true);
+    expect(queue.getStatus().activeContainerCount).toBe(0);
+    queue.resumeGroupsAfterMutation(token);
   });
 
   test('outside the deferral, a mutation stop still stops the runner', async () => {

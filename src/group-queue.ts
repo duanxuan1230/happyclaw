@@ -253,6 +253,8 @@ interface GroupState {
    * again, `ipc_echoed` once model output carried its queryRunId. Null while
    * a reservation still waits for its input, and between queries. */
   queryOpening?: 'stdin' | 'ipc' | 'ipc_echoed' | null;
+  /** The query whose input the model has begun answering. */
+  begunQueryId?: string | null;
   /** Oldest IPC inject appended to the query in flight after its opening
    * input. */
   ipcAppendedSinceAt?: number | null;
@@ -375,6 +377,9 @@ export class GroupQueue {
         groupJid: string,
         snapshot: MessageRetrySnapshot | null,
       ) => void | Promise<void>)
+    | null = null;
+  private onQueryStoppedFn:
+    | ((groupJid: string, inputIds: readonly string[]) => void)
     | null = null;
   private onRetryStoppedFn:
     | ((groupJid: string, snapshot: MessageRetrySnapshot | null) => void)
@@ -556,8 +561,12 @@ export class GroupQueue {
     this.drainWaiting();
   }
 
-  isGroupRuntimeSafetyBlocked(groupJid: string): boolean {
-    return this.runtimeSafetyBlocks.has(this.getMutationPauseKey(groupJid));
+  /** Whether any safety gate is up, or the one of `source` when given. */
+  isGroupRuntimeSafetyBlocked(groupJid: string, source?: string): boolean {
+    const blocks = this.runtimeSafetyBlocks.get(
+      this.getMutationPauseKey(groupJid),
+    );
+    return source === undefined ? !!blocks : !!blocks?.has(source);
   }
 
   private isTerminalMutationDiscarded(groupJid: string): boolean {
@@ -870,6 +879,17 @@ export class GroupQueue {
     ) => void | Promise<void>,
   ): void {
     this.onMaxRetriesExceededFn = fn;
+  }
+
+  /**
+   * Called when an explicit stop interrupts a lane's query, never for a
+   * steer, with the inputs that query answers. A stop deferred until the
+   * runner registers calls it twice.
+   */
+  setOnQueryStopped(
+    fn: (groupJid: string, inputIds: readonly string[]) => void,
+  ): void {
+    this.onQueryStoppedFn = fn;
   }
 
   /**
@@ -1559,25 +1579,42 @@ export class GroupQueue {
    * quiet after the Runner took the input), and the debt clock follows the
    * oldest input appended to it, which only the query's end pays. A system
    * event proves nothing (see isModelOutput), nor does a late event of an
-   * earlier query, which carries that query's id.
+   * earlier query, which carries that query's id. Returns whether this is
+   * the model's first output for the query in flight.
    */
   markRunnerServingQuery(
     groupJid: string,
     event: StreamEvent | undefined,
-  ): void {
+  ): boolean {
     const queryRunId = event?.queryRunId;
-    if (!queryRunId || !isModelOutput(event)) return;
+    if (!queryRunId || !isModelOutput(event)) return false;
     const state = this.resolveActiveState(groupJid);
     if (
       !state?.active ||
       !state.queryInFlight ||
-      state.queryId !== queryRunId ||
-      state.queryOpening !== 'ipc'
+      state.queryId !== queryRunId
     ) {
-      return;
+      return false;
     }
-    state.queryOpening = 'ipc_echoed';
-    state.ipcOwedSinceAt = state.ipcAppendedSinceAt ?? null;
+    if (state.queryOpening === 'ipc') {
+      state.queryOpening = 'ipc_echoed';
+      state.ipcOwedSinceAt = state.ipcAppendedSinceAt ?? null;
+    }
+    const begins = state.begunQueryId !== queryRunId;
+    state.begunQueryId = queryRunId;
+    return begins;
+  }
+
+  /**
+   * Whether the model has begun the query in flight, so its input is in the
+   * SDK session. Interrupting a query before that consumes the input unread.
+   */
+  hasActiveQueryBegun(groupJid: string): boolean {
+    const queryId = this.getActiveQueryId(groupJid);
+    return (
+      queryId !== null &&
+      this.resolveActiveState(groupJid)?.begunQueryId === queryId
+    );
   }
 
   /**
@@ -1718,6 +1755,7 @@ export class GroupQueue {
         // idle rule keeps watching until the query ends.
         state.ipcOwedSinceAt ??= Date.now();
         state.queryOpening = 'ipc';
+        state.begunQueryId = null;
         state.ipcAppendedSinceAt = null;
         return;
       }
@@ -1803,13 +1841,18 @@ export class GroupQueue {
   /** Reserve the next logical query before asynchronous prompt expansion.
    * This closes the idle race where a newly-arriving message could bypass a
    * durable queued follow-up while it is being prepared for IPC injection. */
-  reserveNextQuery(groupJid: string): string | null {
+  reserveNextQuery(
+    groupJid: string,
+    isBlocked?: (jid: string) => boolean,
+  ): string | null {
     const state = this.resolveActiveState(groupJid);
     if (
       !state?.active ||
       state.queryInFlight ||
       state.closing ||
-      state.activeTask?.acceptsInput === false
+      state.activeTask?.acceptsInput === false ||
+      // The caller's check can need SQLite. Only ask for a ready runner.
+      isBlocked?.(groupJid)
     ) {
       return null;
     }
@@ -1936,7 +1979,7 @@ export class GroupQueue {
   }
 
   /** A task serving conversation input runs or waits on the lane of `jid`. */
-  private laneHasInputTask(jid: string): boolean {
+  laneHasInputTask(jid: string): boolean {
     const key = this.getSerializationKey(jid);
     for (const [otherJid, other] of this.groups) {
       if (this.getSerializationKey(otherJid) !== key) continue;
@@ -1953,6 +1996,12 @@ export class GroupQueue {
       this.groups.get(jid)?.pendingTasks.some((task) => task.acceptsInput) ??
       false
     );
+  }
+
+  /** A failed turn owns the next attempt even before its retry is enqueued. */
+  hasArmedRetry(jid: string): boolean {
+    const state = this.groups.get(jid);
+    return !!(state?.retryTimer || state?.queuedRetry);
   }
 
   /** Tasks queued for the lane of `jid` (its serialization key). */
@@ -2811,6 +2860,16 @@ export class GroupQueue {
     // 中断把已积累的 backoff 进度归零。
     this.cancelRetryTimer(state);
 
+    if (reason === 'stop') {
+      try {
+        this.onQueryStoppedFn?.(groupJid, [
+          ...state.currentQueryCoveredMessageIds,
+        ]);
+      } catch (err) {
+        logger.error({ groupJid, err }, 'onQueryStopped callback failed');
+      }
+    }
+
     if (!hasRunnerIpc(state)) {
       if (!state.queryId) return false;
       const stopPending =
@@ -2870,10 +2929,16 @@ export class GroupQueue {
    * Force-stop a group's active container and clear queued work.
    * Returns a promise that resolves when the container has fully exited
    * (state.active becomes false), not just when docker stop completes.
+   * `revokesAccess` marks a stop that takes something away from the runner:
+   * it never waits for the current query (deferStopsToQueryEnd).
    */
   async stopGroup(
     groupJid: string,
-    options?: { force?: boolean; preserveQueuedWork?: boolean },
+    options?: {
+      force?: boolean;
+      preserveQueuedWork?: boolean;
+      revokesAccess?: boolean;
+    },
   ): Promise<void> {
     if (!agentIdOfJid(groupJid)) {
       // A workspace runs nothing itself: stopping it stops every session. Its
@@ -2893,9 +2958,10 @@ export class GroupQueue {
     }
     // A runner whose own tool call is committing this mutation finishes and
     // delivers its turn first; it closes afterwards (deferStopsToQueryEnd).
-    const deferral = preserveQueuedWork
-      ? this.queryEndStopDeferrals.get(this.getSerializationKey(groupJid))
-      : undefined;
+    const deferral =
+      preserveQueuedWork && !options?.revokesAccess
+        ? this.queryEndStopDeferrals.get(this.getSerializationKey(groupJid))
+        : undefined;
     const deferredRunner = deferral ? this.findActiveRunnerFor(groupJid) : null;
     if (deferral && deferredRunner) {
       this.closeAfterQuery(deferredRunner, deferral.onRunnerExit);
@@ -3440,6 +3506,15 @@ export class GroupQueue {
       if (task) this.runTask(jid, task);
     }
     if (this.waitingGroups.size > 0) this.reclaimIdleContainerRunner();
+  }
+
+  /** The lane holds a Runner, waits for a slot or has tasks queued. */
+  hasRunnerOrQueuedWork(groupJid: string): boolean {
+    const state = this.groups.get(groupJid);
+    return (
+      this.waitingGroups.has(groupJid) ||
+      (!!state && (state.active || state.pendingTasks.length > 0))
+    );
   }
 
   getStatus(): {

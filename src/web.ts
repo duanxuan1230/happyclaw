@@ -40,17 +40,13 @@ import {
 } from './schemas.js';
 
 // Middleware
-import {
-  authMiddleware,
-  getAllCookieValues,
-  tryVerifyAny,
-} from './middleware/auth.js';
+import { authMiddleware, verifySessionFromHeaders } from './middleware/auth.js';
 import { guestGuardMiddleware } from './middleware/guest-guard.js';
 import {
   GUEST_READ_ONLY_ERROR,
   canViewGroup,
   redactAutomationRunForGuest,
-  withoutUsageForGuest,
+  messageForGuest,
 } from './guest-access.js';
 import { getGuestAccountState } from './guest-accounts.js';
 
@@ -62,6 +58,7 @@ import memoryRoutes from './routes/memory.js';
 import configRoutes, { injectConfigDeps } from './routes/config.js';
 import type { AutomationWsEvent } from './automation-contract.js';
 import type { WorkItemWsEvent } from './work-items.js';
+import { admitDelegatedWorkerInput } from './work-item-service.js';
 import tasksRoutes from './routes/tasks.js';
 import automationRoutes from './routes/automations.js';
 import adminRoutes from './routes/admin.js';
@@ -70,6 +67,7 @@ import monitorRoutes, { injectMonitorDeps } from './routes/monitor.js';
 import skillsRoutes from './routes/skills.js';
 import browseRoutes from './routes/browse.js';
 import agentRoutes from './routes/agents.js';
+import inboxRoutes from './routes/inbox.js';
 import mcpServersRoutes from './routes/mcp-servers.js';
 import pluginsRoutes from './routes/plugins.js';
 import workspaceConfigRoutes from './routes/workspace-config.js';
@@ -126,6 +124,16 @@ import {
 } from './group-broadcast-acl.js';
 import { onConversationContextCleared } from './context-usage-events.js';
 import {
+  clearSessionBackgroundTasks,
+  projectSessionBackgroundTasks,
+  markSessionBackgroundTasksEndedOnRunnerExit,
+  matchesSessionBackgroundTaskRun,
+  isTaskLifecycleEvent,
+  recordBackgroundTaskEvent,
+  registerSessionBackgroundTaskRun,
+} from './background-tasks.js';
+import { resolveBackgroundTaskExposure } from './turn-trace.js';
+import {
   NO_CONTEXT_USAGE,
   readSessionContextUsage,
   type SessionContextUsage,
@@ -139,6 +147,7 @@ import { agentIdOfJid, stripVirtualJidSuffix } from './utils.js';
 import { isSessionExpired } from './auth.js';
 import type {
   AgentStatus,
+  InteractionMode,
   NewMessage,
   FollowUpMode,
   FollowUpTransition,
@@ -152,12 +161,7 @@ import type {
   RegisteredGroup,
 } from './types.js';
 import type { SessionLiveActivity } from './session-inspect-service.js';
-import {
-  WEB_PORT,
-  SESSION_COOKIE_NAME_SECURE,
-  SESSION_COOKIE_NAME_PLAIN,
-  ASSISTANT_NAME,
-} from './config.js';
+import { WEB_PORT, ASSISTANT_NAME } from './config.js';
 import { isSingleUserHost } from './deployment-mode.js';
 import { workspaceDirOf } from './workspace-dir.js';
 import { expandPluginSlashCommandIfNeeded } from './plugin-expander-core.js';
@@ -167,12 +171,19 @@ import { PLUGIN_EXPANSION_ATTACHMENT_TYPE } from './plugin-expander-sentinel.js'
 import { persistPluginExpansion } from './plugin-expander-store.js';
 import { presentAutomationMessage } from './automation-run-ledger.js';
 import { logger } from './logger.js';
+import { inlineStoredImages, STORED_IMAGE_MARKER } from './attachment-store.js';
 import { buildPresentedAttachments } from './attachment-thumbnails.js';
 import { createOrderedDispatcher } from './ordered-dispatch.js';
 import {
   createWebSocketHeartbeat,
   startWebSocketHeartbeat,
 } from './ws-heartbeat.js';
+import {
+  wsResumeBuffer,
+  type BufferedWsFrame,
+  type WsFrameScope,
+  type WsResumeRequest,
+} from './ws-resume-buffer.js';
 import { recordRunContextSnapshot } from './run-context-snapshot.js';
 import {
   appendTraceEvent,
@@ -377,6 +388,7 @@ app.route('/api/mcp-servers', mcpServersRoutes);
 app.route('/api/plugins', pluginsRoutes);
 app.route('/api/agent-profiles', agentProfileRoutes);
 app.route('/api/workspaces', workspaceRoutes);
+app.route('/api/inbox', inboxRoutes);
 app.route('/api/groups', agentRoutes); // Workspace session routes; /agents paths remain compatibility aliases
 app.route('/api/groups', workspaceConfigRoutes); // Workspace config under /api/groups/:jid/workspace-config
 app.route('/api/groups', turnTraceRoutes); // Stored thinking/trace of a finished turn
@@ -781,6 +793,16 @@ function requeueSafely(requeue: () => void, chatJid: string): void {
   }
 }
 
+/** The visible queue as the Web shows it, images included. */
+function presentQueuedFollowUps(chatJid: string) {
+  return listQueuedFollowUps(chatJid)
+    .map(presentAutomationMessage)
+    .map((item) => ({
+      ...item,
+      attachments: inlineStoredImages(item.attachments),
+    }));
+}
+
 app.get('/api/follow-ups', authMiddleware, async (c) => {
   if (!deps) return c.json({ error: 'Server not initialized' }, 500);
   const chatJid = c.req.query('chatJid')?.trim();
@@ -795,9 +817,7 @@ app.get('/api/follow-ups', authMiddleware, async (c) => {
       ? c.json({ error: 'Group not found' }, 404)
       : c.json({ error: 'Access denied' }, 403);
   }
-  return c.json({
-    items: listQueuedFollowUps(chatJid).map(presentAutomationMessage),
-  });
+  return c.json({ items: presentQueuedFollowUps(chatJid) });
 });
 
 app.post('/api/follow-ups/:messageId/action', authMiddleware, async (c) => {
@@ -1005,6 +1025,23 @@ async function handleAgentConversationMessage(
     }
   }
 
+  const ownerId = parentGroup?.created_by;
+  const owner = ownerId ? getUserById(ownerId) : undefined;
+  const billingAccess =
+    ownerId && owner && owner.role !== 'admin'
+      ? checkBillingAccess(ownerId, owner.role)
+      : null;
+  // A worker waiting for an answer handed back its slot. Mark this input
+  // queued before publishing it or trying to pipe into an idle runner.
+  const parked =
+    agent.source_kind === 'work_item' &&
+    (!billingAccess || billingAccess.allowed) &&
+    !admitDelegatedWorkerInput(
+      virtualChatJid,
+      [messageId],
+      effectiveFollowUpBehavior,
+    );
+
   // Broadcast new_message with agentId so frontend routes to agent tab
   broadcastNewMessage(
     virtualChatJid,
@@ -1018,20 +1055,14 @@ async function handleAgentConversationMessage(
       is_from_me: false,
       attachments: attachmentsStr,
       client_message_id: idempotency?.clientMessageId,
-      delivery_mode: activeRunId ? effectiveFollowUpBehavior : null,
-      delivery_status: deliveryStatus,
-      delivery_run_id: activeRunId,
-      delivery_updated_at: activeRunId ? timestamp : null,
+      delivery_mode: queueForLater || parked ? effectiveFollowUpBehavior : null,
+      delivery_status: parked ? 'queued' : deliveryStatus,
+      delivery_run_id: parked ? null : activeRunId,
+      delivery_updated_at: queueForLater || parked ? timestamp : null,
     },
     agentId,
   );
 
-  const ownerId = parentGroup?.created_by;
-  const owner = ownerId ? getUserById(ownerId) : undefined;
-  const billingAccess =
-    ownerId && owner && owner.role !== 'admin'
-      ? checkBillingAccess(ownerId, owner.role)
-      : null;
   if (billingAccess && !billingAccess.allowed) {
     if (queueForLater) {
       // The input gets its terminal billing answer now: it belongs in the
@@ -1079,9 +1110,9 @@ async function handleAgentConversationMessage(
     };
   }
 
-  if (queueForLater) {
+  if (queueForLater || parked) {
     broadcastFollowUpUpdate(virtualChatJid);
-    if (effectiveFollowUpBehavior === 'steer') {
+    if (!parked && effectiveFollowUpBehavior === 'steer') {
       const steerResult = await deps.promoteFollowUp?.(
         virtualChatJid,
         messageId,
@@ -1102,7 +1133,7 @@ async function handleAgentConversationMessage(
       timestamp,
       ingestSequence: agentMessageCursor.sequence,
       disposition: 'queued',
-      runId: activeRunId,
+      runId: parked ? undefined : (activeRunId ?? undefined),
     };
   }
 
@@ -1434,6 +1465,15 @@ function setupWebSocket(server: any): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 8 * 1024 * 1024,
+    // Only negotiated for a resumable client (see the upgrade handler). Small
+    // delta and control frames are not worth compressing.
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { level: 1 },
+      concurrencyLimit: 10,
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+    },
   });
 
   // 心跳：保活反代/NAT 会掐掉的空闲 upgraded 连接，并回收 TCP 半开的死连接。
@@ -1458,12 +1498,17 @@ function setupWebSocket(server: any): WebSocketServer {
         'WebSocket heartbeat timeout, terminated dead connections',
       );
     }
+    sweepWsResumeBuffer();
   });
 
   server.on('upgrade', (request: any, socket: any, head: any) => {
     let pathname: string;
+    let searchParams: URLSearchParams;
     try {
-      ({ pathname } = new URL(request.url, `http://${request.headers.host}`));
+      ({ pathname, searchParams } = new URL(
+        request.url,
+        `http://${request.headers.host}`,
+      ));
     } catch {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -1517,26 +1562,14 @@ function setupWebSocket(server: any): WebSocketServer {
       }
     }
 
-    // Verify session cookie (HMAC signature + DB lookup).
+    // Verify the session of the Bearer token or cookie, resolved as over HTTP
+    // (HMAC signature + DB lookup).
     // WebSocket upgrade cannot return Set-Cookie, so legacy cookies are
     // accepted here but upgraded on the next HTTP request instead.
     const cookieHeader = request.headers.cookie as string | undefined;
-    let allCookieValues = getAllCookieValues(
-      cookieHeader,
-      SESSION_COOKIE_NAME_SECURE,
-    );
-    if (allCookieValues.length === 0) {
-      allCookieValues = getAllCookieValues(
-        cookieHeader,
-        SESSION_COOKIE_NAME_PLAIN,
-      );
-    }
-    if (allCookieValues.length === 0) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    const verifyResult = tryVerifyAny(allCookieValues);
+    // Repeated headers joined, as over HTTP: then none of them counts.
+    const authHeader = request.headersDistinct.authorization?.join(', ');
+    const verifyResult = verifySessionFromHeaders(cookieHeader, authHeader);
     if (!verifyResult) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
@@ -1582,6 +1615,12 @@ function setupWebSocket(server: any): WebSocketServer {
       return;
     }
     request.__happyclawSessionId = token;
+    request.__happyclawResume = parseWsResumeRequest(searchParams);
+    // A client that does not ask to resume gets the plain connection it always
+    // had: browsers offer compression on every socket.
+    if (!request.__happyclawResume) {
+      delete request.headers['sec-websocket-extensions'];
+    }
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
@@ -1590,6 +1629,8 @@ function setupWebSocket(server: any): WebSocketServer {
 
   wss.on('connection', (ws, request: any) => {
     const sessionId = request?.__happyclawSessionId as string | undefined;
+    const resumeRequest = (request?.__happyclawResume ??
+      null) as WsResumeRequest | null;
     logger.info('WebSocket client connected');
     // 心跳状态：浏览器由协议栈自动回 pong，前端无需改动。
     heartbeat.track(ws);
@@ -1600,6 +1641,7 @@ function setupWebSocket(server: any): WebSocketServer {
       sessionId: sessionId || '',
       userId: connSession?.user_id || '',
       role: (connSession?.role || 'member') as UserRole,
+      ...(resumeRequest ? { resumable: true } : {}),
     });
 
     // Push an authoritative logical-run snapshot on every connection. A warm
@@ -1663,6 +1705,23 @@ function setupWebSocket(server: any): WebSocketServer {
             usageLimitWaits,
           } satisfies WsMessageOut),
         );
+      } catch {
+        /* client not ready */
+      }
+    }
+
+    // Resume handshake, for a client that asked for it: what it missed, then
+    // exactly one ws_resume_ack. All in this tick, so no live frame comes
+    // in between.
+    if (connSession && resumeRequest) {
+      const { frames, ack } = wsResumeBuffer.resume(
+        connSession.user_id,
+        resumeRequest,
+        replayFilterFor(connSession.user_id),
+      );
+      try {
+        for (const frame of frames) ws.send(frame.json);
+        ws.send(JSON.stringify(ack satisfies WsMessageOut));
       } catch {
         /* client not ready */
       }
@@ -2346,6 +2405,81 @@ export function isWsClientBackedUp(client: {
 const wsBackpressure = createBackpressureTracker();
 
 /**
+ * Read `resume=1`, `afterSeq` and `streamId` from `/ws?...`; null for a client
+ * that does not ask to resume.
+ */
+function parseWsResumeRequest(params: URLSearchParams): WsResumeRequest | null {
+  const rawSeq = params.get('afterSeq');
+  if (params.get('resume') !== '1' && rawSeq === null) return null;
+  return {
+    // An unreadable cursor is still a cursor: -1 is before every frame and
+    // belongs to no stream, so it is answered with a gap.
+    afterSeq:
+      rawSeq === null ? null : /^\d{1,15}$/.test(rawSeq) ? Number(rawSeq) : -1,
+    streamId: params.get('streamId'),
+  };
+}
+
+/** Release the resume streams nobody is connected to, and expired frames. */
+export function sweepWsResumeBuffer(now: number = Date.now()): void {
+  const connected = new Set<string>();
+  for (const client of wsClients.values()) {
+    if (client.resumable) connected.add(client.userId);
+  }
+  wsResumeBuffer.sweep(connected, now);
+}
+
+/** The delivery rule of a broadcast (see safeBroadcast) for one user. */
+function receivesBroadcast(
+  user: { id: string; role: UserRole },
+  adminOnly: boolean,
+  allowedUserIds: Set<string> | null | undefined,
+): boolean {
+  // Host-mode workspace events are admin-only, except for a guest whose
+  // active grant on this workspace already put it in allowedUserIds.
+  if (
+    adminOnly &&
+    user.role !== 'admin' &&
+    !(user.role === 'guest' && allowedUserIds?.has(user.id))
+  ) {
+    return false;
+  }
+  // Group isolation: only the workspace owner can see this group's events.
+  // allowedUserIds === null means ownership unresolvable → default-deny EVERYONE
+  // (including admin). 故意这样：解析失败时宁可不广播也不要意外泄漏。
+  return allowedUserIds === undefined || !!allowedUserIds?.has(user.id);
+}
+
+/**
+ * Whether a buffered frame may be replayed to this user now: the rule of a
+ * live broadcast, against today's role, ownership and guest grants. A frame
+ * sent before a grant was withdrawn, a workspace changed hands or an admin was
+ * demoted does not come back.
+ */
+function replayFilterFor(userId: string): (frame: BufferedWsFrame) => boolean {
+  const role = getUserById(userId)?.role;
+  const byScope = new Map<string, boolean>();
+  return ({ adminOnly, scope }) => {
+    if (!role) return false;
+    const user = { id: userId, role };
+    if (!scope) return receivesBroadcast(user, adminOnly, undefined);
+    const key = `${scope.chatJid} ${!!scope.ownerOnly} ${adminOnly}`;
+    let allowed = byScope.get(key);
+    if (allowed === undefined) {
+      allowed = receivesBroadcast(
+        user,
+        adminOnly || isHostGroupJid(stripVirtualJidSuffix(scope.chatJid)),
+        getGroupAllowedUserIds(scope.chatJid, {
+          includeGuests: !scope.ownerOnly,
+        }),
+      );
+      byScope.set(key, allowed);
+    }
+    return allowed;
+  };
+}
+
+/**
  * Broadcast to all connected WebSocket clients.
  * If adminOnly is true, only send to clients whose session belongs to an admin user.
  * If ownerUserId is provided, only send to that user and admins (for group isolation).
@@ -2362,13 +2496,33 @@ const wsBackpressure = createBackpressureTracker();
  *     管理员意外看到本不该看的群组事件。注意先前文档说"only admin can see"
  *     与代码不一致，代码 default-deny 更安全所以保留代码、对齐注释。
  *   - Set<string>: only these workspace owners
+ * @param scope - The workspace chat the message shows up in (null: none), from
+ *   which a replay to a resuming client works out again who may see it
  */
 function safeBroadcast(
   msg: WsMessageOut,
-  adminOnly = false,
-  allowedUserIds?: Set<string> | null,
+  adminOnly: boolean,
+  allowedUserIds: Set<string> | null | undefined,
+  scope: WsFrameScope | null,
 ): void {
   const data = JSON.stringify(msg);
+  // Users with a resume stream get the frame numbered, connected or not; one
+  // seq per user, however many sockets they have. Only a frame the user may
+  // receive takes a seq: the client reads a skipped one as a gap.
+  const numbered = new Map<string, string>();
+  for (const userId of wsResumeBuffer.userIds()) {
+    const role = getUserById(userId)?.role;
+    if (
+      role &&
+      receivesBroadcast({ id: userId, role }, adminOnly, allowedUserIds)
+    ) {
+      numbered.set(
+        userId,
+        wsResumeBuffer.record(userId, msg, { adminOnly, scope }),
+      );
+    }
+  }
+
   for (const [client, clientInfo] of wsClients) {
     if (client.readyState !== WebSocket.OPEN) {
       wsClients.delete(client);
@@ -2402,23 +2556,14 @@ function safeBroadcast(
       continue;
     }
 
-    // Host-mode workspace events are admin-only, except for a guest whose
-    // active grant on this workspace already put it in allowedUserIds.
     if (
-      adminOnly &&
-      session.role !== 'admin' &&
-      !(session.role === 'guest' && allowedUserIds?.has(session.user_id))
+      !receivesBroadcast(
+        { id: session.user_id, role: session.role },
+        adminOnly,
+        allowedUserIds,
+      )
     ) {
       continue;
-    }
-
-    // Group isolation: only the workspace owner can see this group's events.
-    // allowedUserIds === null means ownership unresolvable → default-deny EVERYONE
-    // (including admin). 故意这样：解析失败时宁可不广播也不要意外泄漏。
-    if (allowedUserIds !== undefined) {
-      if (allowedUserIds === null || !allowedUserIds.has(session.user_id)) {
-        continue;
-      }
     }
 
     if (wsBackpressure.observe(client, isWsClientBackedUp(client))) {
@@ -2431,8 +2576,11 @@ function safeBroadcast(
       continue;
     }
 
+    const frame = clientInfo.resumable ? numbered.get(session.user_id) : data;
+    if (frame === undefined) continue;
+
     try {
-      client.send(data);
+      client.send(frame);
     } catch {
       wsClients.delete(client);
     }
@@ -2497,6 +2645,14 @@ function normalizeRuntimeJid(chatJid: string): string {
   return `${normalizeHomeJid(baseJid)}${chatJid.slice(markerIndex)}`;
 }
 
+/** What a frame about `chatJid` is about, for a resuming client (WsFrameScope). */
+function frameScopeOf(chatJid: string): WsFrameScope {
+  const shownIn = normalizeRuntimeJid(chatJid);
+  return shownIn === chatJid
+    ? { chatJid }
+    : { chatJid: shownIn, sourceJid: chatJid };
+}
+
 /**
  * Send a chat's event to its owner and, as `guestMsg`, to the guests watching
  * it: the same message by default, a trimmed copy, or nothing (null) for
@@ -2513,13 +2669,17 @@ function broadcastToGroupAudience(
   // Unresolvable ownership: nobody, admins included.
   if (!audience) return;
   const { ownerId, guestIds } = audience;
+  const scope = frameScopeOf(aclJid);
   if (guestMsg === msg) {
-    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]));
+    safeBroadcast(msg, adminOnly, new Set([ownerId, ...guestIds]), scope);
     return;
   }
-  safeBroadcast(msg, adminOnly, new Set([ownerId]));
+  safeBroadcast(msg, adminOnly, new Set([ownerId]), {
+    ...scope,
+    ownerOnly: true,
+  });
   if (guestMsg && guestIds.length > 0) {
-    safeBroadcast(guestMsg, adminOnly, new Set(guestIds));
+    safeBroadcast(guestMsg, adminOnly, new Set(guestIds), scope);
   }
 }
 
@@ -2531,6 +2691,7 @@ export function broadcastToWebClients(chatJid: string, text: string): void {
     { type: 'agent_reply', chatJid: jid, text, timestamp },
     isHostGroupJid(chatJid),
     allowedUserIds,
+    frameScopeOf(chatJid),
   );
 }
 
@@ -2557,9 +2718,11 @@ export function broadcastNewMessage(
   agentId?: string,
   source?: string,
 ): void {
+  // A row read back from the database names its images instead of holding them.
   const needsThumbnail =
     typeof msg.attachments === 'string' &&
-    msg.attachments.length > BROADCAST_THUMBNAIL_MIN_ATTACHMENT_CHARS;
+    (msg.attachments.length > BROADCAST_THUMBNAIL_MIN_ATTACHMENT_CHARS ||
+      msg.attachments.includes(STORED_IMAGE_MARKER));
   dispatchMessageBroadcast(
     chatJid,
     msg,
@@ -2616,7 +2779,7 @@ function deliverNewMessage(
     ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
     ...(source ? { source } : {}),
   };
-  const guestMessage = withoutUsageForGuest(message);
+  const guestMessage = messageForGuest(message);
   broadcastToGroupAudience(
     baseChatJid,
     wsMsg,
@@ -2646,7 +2809,12 @@ export function broadcastMessageDeleted(
     messageId,
     ...(agentId ? { agentId } : {}),
   };
-  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds);
+  safeBroadcast(
+    wsMsg,
+    isHostGroupJid(jid),
+    allowedUserIds,
+    frameScopeOf(baseChatJid),
+  );
 }
 
 /**
@@ -2675,13 +2843,21 @@ export function broadcastMessageTrace(
     turnId,
     ...(agentId ? { agentId } : {}),
   };
-  safeBroadcast(wsMsg, isHostGroupJid(jid), allowedUserIds);
+  safeBroadcast(
+    wsMsg,
+    isHostGroupJid(jid),
+    allowedUserIds,
+    frameScopeOf(baseChatJid),
+  );
 }
 
 export function broadcastFollowUpUpdate(
   chatJid: string,
   transition?: FollowUpTransition,
 ): void {
+  // The queue's images are read from their files: not for nobody, which a
+  // client that lost its socket and may resume is not.
+  if (wsClients.size === 0 && !wsResumeBuffer.active) return;
   let baseChatJid = chatJid;
   let agentId: string | undefined;
   if (chatJid.includes('#agent:')) {
@@ -2691,7 +2867,7 @@ export function broadcastFollowUpUpdate(
   }
   const jid = normalizeHomeJid(baseChatJid);
   const allowedUserIds = getGroupAllowedUserIds(baseChatJid);
-  const items = listQueuedFollowUps(chatJid).map(presentAutomationMessage);
+  const items = presentQueuedFollowUps(chatJid);
   const msg: WsMessageOut = {
     type: 'follow_up_update',
     chatJid: jid,
@@ -2699,7 +2875,12 @@ export function broadcastFollowUpUpdate(
     ...(agentId ? { agentId } : {}),
     ...(transition ? { transition } : {}),
   };
-  safeBroadcast(msg, isHostGroupJid(baseChatJid), allowedUserIds);
+  safeBroadcast(
+    msg,
+    isHostGroupJid(baseChatJid),
+    allowedUserIds,
+    frameScopeOf(baseChatJid),
+  );
 }
 
 /** Tell clients a Session's usage-limit wait started (resumeAt) or ended. */
@@ -2719,6 +2900,7 @@ export function broadcastUsageLimitWait(
     msg,
     isHostGroupJid(baseChatJid),
     getGroupAllowedUserIds(baseChatJid),
+    frameScopeOf(baseChatJid),
   );
 }
 
@@ -2729,6 +2911,7 @@ export function broadcastTyping(chatJid: string, isTyping: boolean): void {
     { type: 'typing', chatJid: jid, isTyping },
     isHostGroupJid(chatJid),
     allowedUserIds,
+    frameScopeOf(chatJid),
   );
 }
 
@@ -3541,11 +3724,33 @@ export function broadcastStreamEvent(
     }
     return;
   }
-  // A finished sub-agent's answer (up to 16k characters) only feeds the
-  // host's replay checkpoint; the Web never reads it.
-  if (event.taskResult !== undefined) {
+  // Keep the original tool/task timeline, including workflows, for both
+  // audiences. Checkpoint answers and registry metadata never reach the Web.
+  if (
+    isTaskLifecycleEvent(event) ||
+    event.taskResult !== undefined ||
+    event.outputFile !== undefined ||
+    event.sdkTaskId !== undefined ||
+    event.taskResultTotalBytes !== undefined ||
+    event.taskResultTruncated !== undefined ||
+    event.backgroundListed !== undefined
+  ) {
     event = { ...event };
     delete event.taskResult;
+    delete event.taskResultTotalBytes;
+    delete event.taskResultTruncated;
+    delete event.outputFile;
+    delete event.sdkTaskId;
+    delete event.backgroundListed;
+    if (isTaskLifecycleEvent(event)) delete event.toolInput;
+    if (
+      event.taskPatch &&
+      typeof event.taskPatch === 'object' &&
+      'output_file' in event.taskPatch
+    ) {
+      const { output_file: _file, ...patch } = event.taskPatch;
+      event.taskPatch = patch;
+    }
   }
 
   const jid = normalizeHomeJid(chatJid);
@@ -3607,6 +3812,7 @@ export function broadcastGroupCreated(
     { type: 'group_created', jid, folder, name },
     false,
     allowedUserIds,
+    { chatJid: jid },
   );
 }
 
@@ -3621,7 +3827,7 @@ export function broadcastBillingUpdate(
   };
   // Send only to the specific user
   const allowedUserIds = new Set([userId]);
-  safeBroadcast(msg, false, allowedUserIds);
+  safeBroadcast(msg, false, allowedUserIds, null);
 }
 
 /**
@@ -3629,7 +3835,10 @@ export function broadcastBillingUpdate(
  * workspace, the latter without pre-run check output (as over REST).
  */
 export function broadcastAutomationEvent(event: AutomationWsEvent): void {
-  safeBroadcast(event, false, new Set([event.ownerId]));
+  safeBroadcast(event, false, new Set([event.ownerId]), {
+    chatJid: event.workspaceJid,
+    ownerOnly: true,
+  });
   if (getRegisteredGroup(event.workspaceJid)?.created_by !== event.ownerId) {
     return;
   }
@@ -3639,7 +3848,9 @@ export function broadcastAutomationEvent(event: AutomationWsEvent): void {
     event.type === 'automation_run_updated'
       ? { ...event, run: redactAutomationRunForGuest(event.run) }
       : event;
-  safeBroadcast(guestEvent, false, new Set(guests));
+  safeBroadcast(guestEvent, false, new Set(guests), {
+    chatJid: event.workspaceJid,
+  });
 }
 
 /**
@@ -3649,7 +3860,10 @@ export function broadcastAutomationEvent(event: AutomationWsEvent): void {
 export function broadcastWorkItemEvent(event: WorkItemWsEvent): void {
   const ownerId = getRegisteredGroup(event.workspaceJid)?.created_by;
   if (!ownerId) return;
-  safeBroadcast(event, false, new Set([ownerId]));
+  safeBroadcast(event, false, new Set([ownerId]), {
+    chatJid: event.workspaceJid,
+    ownerOnly: true,
+  });
 }
 
 export function broadcastWhatsAppStatus(
@@ -3671,7 +3885,7 @@ export function broadcastWhatsAppStatus(
     ...state,
   };
   const allowedUserIds = new Set([userId]);
-  safeBroadcast(msg, false, allowedUserIds);
+  safeBroadcast(msg, false, allowedUserIds, null);
 }
 
 export function broadcastChannelAccountStatus(
@@ -3692,7 +3906,7 @@ export function broadcastChannelAccountStatus(
     accountId,
     ...state,
   };
-  safeBroadcast(msg, false, new Set([userId]));
+  safeBroadcast(msg, false, new Set([userId]), null);
 }
 
 export function broadcastAgentStatus(
@@ -3706,17 +3920,16 @@ export function broadcastAgentStatus(
   titleGenerating?: boolean,
 ): void {
   const jid = normalizeHomeJid(chatJid);
-  // Resolve kind from DB if not provided; a /sw task also names the session
-  // that started it, whose transcript streams it.
-  const stored = kind && kind !== 'spawn' ? undefined : getAgent(agentId);
+  // Even an explicit kind doesn't tell clients which sessions are workers.
+  const removed = resultSummary === '__removed__';
+  const stored = removed ? undefined : getAgent(agentId);
   const resolvedKind = kind || stored?.kind;
   const spawnedFromJid =
     resolvedKind === 'spawn' ? stored?.spawned_from_jid : undefined;
   // Every tab learns a session's worktree branch from its status updates.
-  const worktree =
-    resultSummary === '__removed__'
-      ? null
-      : toSessionWorktreePayload(getSessionWorktree(agentId));
+  const worktree = removed
+    ? null
+    : toSessionWorktreePayload(getSessionWorktree(agentId));
   const msg: WsMessageOut = {
     type: 'agent_status',
     chatJid: jid,
@@ -3727,6 +3940,7 @@ export function broadcastAgentStatus(
     prompt,
     resultSummary,
     titleGenerating,
+    ...(stored ? { sourceKind: stored.source_kind ?? null } : {}),
     ...(spawnedFromJid ? { spawnedFromJid } : {}),
     ...(worktree ? { worktree } : {}),
   };
@@ -3794,7 +4008,12 @@ export function broadcastRunnerState(
     chatJid: jid,
     state,
   };
-  safeBroadcast(msg, isHostGroupJid(baseJid), allowedUserIds);
+  safeBroadcast(
+    msg,
+    isHostGroupJid(baseJid),
+    allowedUserIds,
+    frameScopeOf(chatJid),
+  );
   if (state === 'idle') pruneOrphanedAgentSnapshots(jid);
 }
 
@@ -3833,6 +4052,7 @@ export function broadcastRunStarted(
   const allowedUserIds = getGroupAllowedUserIds(baseJid);
   activeLogicalRuns.set(jid, { runId, startedAt });
   streamRunFence.start(jid, runId);
+  registerSessionBackgroundTaskRun(jid, runId);
   // New exact attempt supersedes the previous attempt's late-event tombstone.
   snapshotTombstones.delete(jid);
   safeBroadcast(
@@ -3845,6 +4065,7 @@ export function broadcastRunStarted(
     },
     isHostGroupJid(baseJid),
     allowedUserIds,
+    frameScopeOf(chatJid),
   );
 }
 
@@ -3873,6 +4094,7 @@ export async function broadcastContextUsage(
         isHostGroupJid(jid),
         // Token usage; REST denies guests context-usage too.
         getGroupAllowedUserIds(jid, { includeGuests: false }),
+        { chatJid: jid, ownerOnly: true },
       );
     }
   } catch (err) {
@@ -3883,9 +4105,88 @@ export async function broadcastContextUsage(
   }
 }
 
+export function broadcastBackgroundTasksUpdate(
+  chatJid: string,
+  agentId: string,
+): void {
+  try {
+    const group = getRegisteredGroup(chatJid);
+    const agent = getAgent(agentId);
+    if (!group || agent?.chat_jid !== chatJid) return;
+    const tasks = projectSessionBackgroundTasks(
+      `${chatJid}#agent:${agentId}`,
+      resolveBackgroundTaskExposure(group.folder, agent.kind),
+    );
+    if (!tasks) return;
+    broadcastToGroupAudience(
+      chatJid,
+      {
+        type: 'background_tasks_updated',
+        chatJid,
+        agentId,
+        tasks,
+      },
+      isHostGroupJid(chatJid),
+      null,
+    );
+  } catch (err) {
+    logger.warn(
+      { err, chatJid, agentId },
+      'Failed to publish background task update',
+    );
+  }
+}
+
+// The observer cannot advance a stream fence, restore a snapshot or affect
+// settlement. A detached task may outlive its initiating Web turn.
+export function observeSessionBackgroundTaskStreamEvent(
+  runtimeJid: string,
+  event: StreamEvent,
+  executionMode: 'host' | 'container' = 'container',
+  interactionMode: InteractionMode = 'assistant',
+): void {
+  const jid = normalizeRuntimeJid(runtimeJid);
+  const id = event.parentToolUseId || event.taskId;
+  const agentId = agentIdOfJid(jid);
+  if (!id || !agentId) return;
+  if (
+    event.queryRunId &&
+    activeLogicalRuns.get(jid)?.runId !== event.queryRunId &&
+    !matchesSessionBackgroundTaskRun(jid, id, event.queryRunId)
+  )
+    return;
+  if (
+    recordBackgroundTaskEvent(jid, event, Date.now(), {
+      executionMode,
+      interactionMode,
+    })
+  ) {
+    broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
+  }
+}
+
+export function finalizeSessionBackgroundTasksOnRunnerExit(
+  runtimeJid: string,
+): void {
+  const jid = normalizeRuntimeJid(runtimeJid);
+  const agentId = agentIdOfJid(jid);
+  if (!agentId) return;
+  if (markSessionBackgroundTasksEndedOnRunnerExit(jid)) {
+    broadcastBackgroundTasksUpdate(stripVirtualJidSuffix(jid), agentId);
+  }
+}
+
 // A cleared conversation shows an empty ring until its next turn.
 onConversationContextCleared((groupFolder, agentId) => {
   void broadcastContextUsage(groupFolder, agentId, NO_CONTEXT_USAGE);
+  for (const jid of getJidsByFolder(groupFolder)) {
+    if (
+      jid.startsWith('web:') &&
+      clearSessionBackgroundTasks(`${jid}#agent:${agentId}`)
+    ) {
+      broadcastBackgroundTasksUpdate(jid, agentId);
+    }
+  }
 });
 
 export function broadcastRunFinished(
@@ -3911,6 +4212,7 @@ export function broadcastRunFinished(
     },
     isHostGroupJid(baseJid),
     allowedUserIds,
+    frameScopeOf(chatJid),
   );
 
   if (current?.runId !== runId) return;
@@ -3928,14 +4230,19 @@ export function broadcastRunFinished(
 }
 
 export function broadcastDockerPullLog(line: string): void {
-  safeBroadcast({ type: 'docker_pull_log', line }, true);
+  safeBroadcast({ type: 'docker_pull_log', line }, true, undefined, null);
 }
 
 export function broadcastDockerPullComplete(
   success: boolean,
   error?: string,
 ): void {
-  safeBroadcast({ type: 'docker_pull_complete', success, error }, true);
+  safeBroadcast(
+    { type: 'docker_pull_complete', success, error },
+    true,
+    undefined,
+    null,
+  );
 }
 
 // --- Server Startup ---

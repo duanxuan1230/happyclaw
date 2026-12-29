@@ -1,12 +1,17 @@
 import { PhoneBarButton } from '../components/layout/PhonePageHeader';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { FolderPlus, Plus, SquarePen } from 'lucide-react';
+import { FolderPlus, Plus, Search, SquarePen } from 'lucide-react';
 import { useChatStore } from '../stores/chat';
 import { useAuthStore, useIsGuest } from '../stores/auth';
 import { ChatView } from '../components/chat/ChatView';
 import { DeleteWorkspaceDialog } from '../components/chat/DeleteWorkspaceDialog';
-import { WorkspaceTree } from '../components/layout/sidebar/WorkspaceTree';
+import {
+  WorkspaceTree,
+  WorkspaceFilterBar,
+  WorkspaceFilterButton,
+  useWorkspaceSearch,
+} from '../components/layout/sidebar/WorkspaceTree';
 import {
   PhoneWorkspaceList,
   type PhoneWorkspaceActions,
@@ -126,9 +131,11 @@ export function ChatPage() {
 
   // Mobile and desktop share the same Agent-first navigation contract.
   const { agentSections, agentPartitions } = useWorkspaceTree();
+  const filter = useWorkspaceSearch(agentPartitions, currentGroup);
   const { startNewConversation, creatingSession } = useNewConversation();
   // One create-workspace dialog for the app, hosted by AppLayout.
   const setCreateOpen = useShellStore((s) => s.setCreateWorkspaceOpen);
+  const setPaletteOpen = useShellStore((s) => s.setPaletteOpen);
   const revealOnPhoneHome = useShellStore((s) => s.revealOnPhoneHome);
   const hasAnyGroup = agentSections.length > 0;
 
@@ -300,6 +307,11 @@ export function ChatPage() {
             <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
               {brand}
             </div>
+            <PhoneBarButton
+              label="搜索会话与操作"
+              icon={<Search className="size-5" />}
+              onClick={() => setPaletteOpen(true)}
+            />
             {isGuest ? (
               <GuestBadge className="mr-2" />
             ) : (
@@ -345,6 +357,10 @@ export function ChatPage() {
               />
               {brand}
             </div>
+            <WorkspaceFilterButton
+              filter={filter}
+              className="pointer-coarse:size-10"
+            />
             {isGuest ? (
               <GuestBadge />
             ) : (
@@ -386,10 +402,13 @@ export function ChatPage() {
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
+          <WorkspaceFilterBar filter={filter} variant="narrow" />
           {hasAnyGroup ? (
             <div className="px-2 pb-nav-safe">
               <WorkspaceTree
                 variant="mobile"
+                matches={filter.matches}
+                onResetSearch={filter.resetSearch}
                 primary={agentPartitions.primary}
                 custom={agentPartitions.custom}
                 currentGroupJid={currentGroup}

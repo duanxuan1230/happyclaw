@@ -13,10 +13,12 @@ const WS = 'web:flow-x';
 describe('guest route allowlist', () => {
   test.each([
     ['GET', '/api/auth/status'],
+    ['GET', '/api/inbox/pending-questions'],
     ['GET', '/api/auth/me'],
     ['GET', '/api/build'],
     ['PUT', '/api/auth/password'],
     ['POST', '/api/auth/logout'],
+    ['POST', '/api/auth/pair-codes/redeem'],
     ['GET', '/api/groups'],
     ['HEAD', '/api/groups/web%3Aflow-x/messages'],
     ['GET', `/api/groups/${WS}/messages/m1/attachments/0/original`],
@@ -56,6 +58,8 @@ describe('guest route allowlist', () => {
     ['DELETE', '/api/automations/a1'],
     ['PATCH', '/api/auth/password'],
     // Reads deliberately left out.
+    ['GET', `/api/groups/${WS}/agents/a/background-tasks`],
+    ['GET', `/api/groups/${WS}/agents/a/background-tasks/t/output`],
     ['GET', '/api/tasks'],
     ['GET', '/api/tasks/runs/r1'],
     ['GET', '/api/automations/for-session'],
@@ -88,6 +92,7 @@ describe('guest route allowlist', () => {
     ['POST', '/api/auth/passkeys'],
     ['PATCH', '/api/auth/passkeys/c1'],
     ['POST', '/api/auth/passkeys/c1/delete'],
+    ['POST', '/api/auth/pair-codes'],
     // Web Push belongs to a full account.
     ['GET', '/api/push/vapid-public-key'],
     ['GET', '/api/push/status'],

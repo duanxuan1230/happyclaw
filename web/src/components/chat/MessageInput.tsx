@@ -22,6 +22,7 @@ import { useStableCallback } from '@/hooks/useStableCallback';
 import { successTap } from '../../hooks/useHaptic';
 import { useShellStore } from '../../stores/shell';
 import { useAuthStore } from '../../stores/auth';
+import { captureUserScope } from '../../stores/user-scope';
 import { cn } from '@/lib/utils';
 import { EASE_SNAPPY } from '@/lib/motion';
 import { ImageLightbox } from './ImageLightbox';
@@ -81,7 +82,9 @@ import { ComposerPalette, paletteOptionId } from './composer/ComposerPalette';
 import { ComposerToolbar } from './composer/ComposerToolbar';
 import {
   draftDocFor,
+  noteDraftEdit,
   readPersistedDraft,
+  reserveDraftRestore,
   writePersistedDraft,
 } from './composer/draftStorage';
 import { QueuedFollowUpsPanel } from './composer/QueuedFollowUps';
@@ -100,17 +103,25 @@ export interface MessageInputHandle {
   acceptDrop: (dataTransfer: DataTransfer) => void;
 }
 
+interface FollowUpEdit {
+  id: string;
+  initial: string;
+  content: string;
+  saving: boolean;
+}
+
 interface MessageInputProps {
   /**
    * 发送回调。返回 boolean 表示发送是否成功：
    * - true：MessageInput 清空本次发出的内容和附件（发送期间新输入的保留）
    * - false：保留输入框内容和附件，用户可重试（弱网/断网场景）
+   * - undefined：已切换账号且发送结果不明，不恢复可能已经发出的文字
    */
   onSend: (
     content: string,
     attachments?: Array<{ data: string; mimeType: string }>,
     followUpBehavior?: FollowUpMode,
-  ) => Promise<boolean> | boolean;
+  ) => Promise<boolean | undefined> | boolean;
   groupJid?: string;
   /**
    * Conversation the draft and pending attachments belong to: the session
@@ -173,6 +184,23 @@ let focusHandoffAt = Number.NEGATIVE_INFINITY;
 let handledFocusRequest = { nonce: 0, at: Number.NEGATIVE_INFINITY };
 let handledDraftRequestNonce = 0;
 
+/** Let ProseMirror see the final IME input before replacing the document. */
+function waitForCompositionEnd(editor: Editor): Promise<void> {
+  return new Promise((resolve) => {
+    const { dom } = editor.view;
+    const finish = () => {
+      dom.removeEventListener('compositionend', finish);
+      dom.removeEventListener('blur', finish);
+      editor.off('destroy', finish);
+      setTimeout(resolve, 0);
+    };
+    // Losing focus or switching conversations can skip compositionend.
+    dom.addEventListener('compositionend', finish);
+    dom.addEventListener('blur', finish);
+    editor.on('destroy', finish);
+  });
+}
+
 /** The draft a composer for `key` opens with, chips included when known. */
 function initialDraft(
   key: string | undefined,
@@ -230,13 +258,13 @@ export const MessageInput = memo(function MessageInput({
     getDefaultFollowUpMode(),
   );
   const [actingOn, setActingOn] = useState<Set<string>>(() => new Set());
-  const [editingFollowUpId, setEditingFollowUpId] = useState<string | null>(
-    null,
-  );
-  const [editingFollowUpContent, setEditingFollowUpContent] = useState('');
-  const [savingFollowUpId, setSavingFollowUpId] = useState<string | null>(null);
-  const editingFollowUpInitialContentRef = useRef('');
-  const editingFollowUpContentRef = useRef('');
+  const [followUpEdit, setFollowUpEdit] = useState<FollowUpEdit | null>(null);
+  // Two shortcuts can arrive before React has committed the disabled buttons.
+  const editRef = useRef<FollowUpEdit | null>(null);
+  const updateEdit = useCallback((edit: FollowUpEdit | null) => {
+    editRef.current = edit;
+    setFollowUpEdit(edit);
+  }, []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -290,10 +318,12 @@ export const MessageInput = memo(function MessageInput({
   const { pendingFiles, pendingImages } = attachments;
 
   const saveDraft = useChatStore((s) => s.saveDraft);
+  // A send or an unmount flush can settle after sign-out cleared this tab.
+  const [currentScope] = useState(captureUserScope);
   /** Store `text` as the draft of `key`, minus a send still in flight. */
   const persistDraft = useCallback(
     (key: string | undefined, text: string, editor?: Editor) => {
-      if (!key) return;
+      if (!key || !currentScope()) return;
       const inFlight = inFlightSendRef.current;
       const value = (
         inFlight?.key === key
@@ -313,7 +343,7 @@ export const MessageInput = memo(function MessageInput({
           : undefined;
       writePersistedDraft(userIdRef.current ?? null, key, value, doc);
     },
-    [saveDraft],
+    [currentScope, saveDraft],
   );
   const { mode: displayMode } = useDisplayMode();
   const isCompact = displayMode === 'compact';
@@ -387,6 +417,7 @@ export const MessageInput = memo(function MessageInput({
           recallRef.current = null;
         }
         if (replacingRef.current) return;
+        noteDraftEdit(userIdRef.current, draftTargetRef.current);
         noteComposerInput();
         debouncedSaveDraft(current);
       },
@@ -620,6 +651,12 @@ export const MessageInput = memo(function MessageInput({
   }
 
   const handleSend = async (modeOverride?: FollowUpMode) => {
+    // The send button keeps focus in the editor, so unlike Enter its click
+    // can reach us with uncommitted preedit text still in the document.
+    if (editor.view.composing) {
+      showSendError('请先完成输入法选字，再发送');
+      return;
+    }
     // Snapshot what this send carries. The composer stays editable while the
     // request is in flight; only this snapshot leaves it on success.
     const sentText = serializeEditorContent(editor).text;
@@ -648,15 +685,23 @@ export const MessageInput = memo(function MessageInput({
     setSending(true);
     setSendError(null);
     if (target) {
+      // This save supersedes the pending debounce. A later edit schedules its own.
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = undefined;
       inFlightSendRef.current = { key: target, text: sentText };
       persistDraft(target, sentText);
     }
+    const sentDoc = editor.state.doc;
+    const settleDraft =
+      target && userId && trimmed && !recallRef.current
+        ? reserveDraftRestore(userId, target)
+        : undefined;
     const attachmentsPayload =
       sentImages.length > 0
         ? sentImages.map((img) => ({ data: img.data, mimeType: img.mimeType }))
         : undefined;
 
-    let ok = false;
+    let ok: boolean | undefined;
     try {
       ok = await onSend(
         message,
@@ -664,9 +709,29 @@ export const MessageInput = memo(function MessageInput({
         modeOverride ?? (isRunning ? followUpMode : undefined),
       );
     } catch {
-      ok = false;
+      ok = undefined;
+    }
+    settleDraft?.(
+      !currentScope() && ok === false
+        ? { text: trimmed, doc: sentDoc.toJSON() }
+        : undefined,
+    );
+
+    // Replacing the document during the next draft's composition detaches
+    // the IME range: committing 草稿 would then append it to the preedit cao.
+    // Keep the sent prefix out of saved drafts until it is safe to remove.
+    while (
+      ok &&
+      sentText &&
+      attachments.isCurrentTarget(target) &&
+      !editor.isDestroyed &&
+      editor.view.composing &&
+      editor.view.hasFocus()
+    ) {
+      await waitForCompositionEnd(editor);
     }
 
+    if (!currentScope()) return;
     // Switched away mid-flight: this instance's state is gone or belongs to
     // another conversation; only the stored draft of `target` is fixed up.
     const stillHere =
@@ -720,42 +785,41 @@ export const MessageInput = memo(function MessageInput({
     }
   };
 
-  const beginEditingFollowUp = (item: QueuedFollowUp) => {
-    setEditingFollowUpId(item.id);
-    setEditingFollowUpContent(item.content);
-    editingFollowUpInitialContentRef.current = item.content;
-    editingFollowUpContentRef.current = item.content;
-  };
-
-  const saveFollowUpEdit = async (item: QueuedFollowUp) => {
-    const nextContent = editingFollowUpContentRef.current.trim();
-    if (!nextContent) return;
-    setSavingFollowUpId(item.id);
-    const saved = await handleFollowUpAction(item, 'edit', nextContent);
-    setSavingFollowUpId(null);
-    if (saved) {
-      setEditingFollowUpId(null);
-      setEditingFollowUpContent('');
-      editingFollowUpInitialContentRef.current = '';
-      editingFollowUpContentRef.current = '';
-    }
-  };
-
   const followUpAction = useStableCallback(
     (item: QueuedFollowUp, action: FollowUpQueueAction) =>
       handleFollowUpAction(item, action),
   );
-  const beginEditFollowUp = useStableCallback(beginEditingFollowUp);
-  const saveEditedFollowUp = useStableCallback(saveFollowUpEdit);
-  const changeEditedFollowUp = useStableCallback((value: string) => {
-    editingFollowUpContentRef.current = value;
-    setEditingFollowUpContent(value);
+  const beginEditFollowUp = useStableCallback((item: QueuedFollowUp) => {
+    if (editRef.current) return;
+    updateEdit({
+      id: item.id,
+      initial: item.content,
+      content: item.content,
+      saving: false,
+    });
+  });
+  const saveEditedFollowUp = useStableCallback(async (item: QueuedFollowUp) => {
+    const edit = editRef.current;
+    if (!edit || edit.saving || edit.id !== item.id) return;
+    const content = edit.content.trim();
+    if (!content) return;
+    const pending = { ...edit, saving: true };
+    updateEdit(pending);
+    let saved = false;
+    try {
+      saved = await handleFollowUpAction(item, 'edit', content);
+    } catch {
+      showSendError('保存排队消息失败，修改已保留，请重试');
+    } finally {
+      if (editRef.current === pending) updateEdit(saved ? null : edit);
+    }
+  });
+  const changeEditedFollowUp = useStableCallback((content: string) => {
+    const edit = editRef.current;
+    if (edit && !edit.saving) updateEdit({ ...edit, content });
   });
   const cancelFollowUpEdit = useStableCallback(() => {
-    setEditingFollowUpId(null);
-    setEditingFollowUpContent('');
-    editingFollowUpInitialContentRef.current = '';
-    editingFollowUpContentRef.current = '';
+    if (!editRef.current?.saving) updateEdit(null);
   });
 
   // A run can finish while the user is editing the next queued message. The
@@ -763,26 +827,20 @@ export const MessageInput = memo(function MessageInput({
   // queue before Save can be clicked. Never silently discard what the user
   // typed: move an unsaved edit back into the main composer and explain why.
   useEffect(() => {
-    if (!editingFollowUpId || savingFollowUpId === editingFollowUpId) return;
-    if (queuedFollowUps.some((item) => item.id === editingFollowUpId)) return;
+    if (
+      !followUpEdit ||
+      followUpEdit.saving ||
+      editRef.current !== followUpEdit
+    )
+      return;
+    if (queuedFollowUps.some((item) => item.id === followUpEdit.id)) return;
 
-    const recovered = editingFollowUpContentRef.current.trim();
-    const initialContent = editingFollowUpInitialContentRef.current.trim();
-    setEditingFollowUpId(null);
-    setEditingFollowUpContent('');
-    editingFollowUpInitialContentRef.current = '';
-    editingFollowUpContentRef.current = '';
-
-    if (!recovered || recovered === initialContent) return;
+    const recovered = followUpEdit.content.trim();
+    updateEdit(null);
+    if (!recovered || recovered === followUpEdit.initial.trim()) return;
     appendComposerText(editor, recovered, { gap: 1, focus: false });
     showSendError('这条消息已开始处理，未保存的修改已移到输入框', 5000);
-  }, [
-    editor,
-    editingFollowUpId,
-    queuedFollowUps,
-    savingFollowUpId,
-    showSendError,
-  ]);
+  }, [editor, followUpEdit, queuedFollowUps, showSendError, updateEdit]);
 
   const handleStop = async () => {
     if (!onStop || stopping || disabled) return;
@@ -989,7 +1047,7 @@ export const MessageInput = memo(function MessageInput({
     !hasPayload &&
     queuedFollowUps.length === 0 &&
     !palette.open &&
-    !editingFollowUpId &&
+    !followUpEdit &&
     !sendError;
   const dockCard = dock && !pill;
   const dockApi = useMemo<ComposerDockApi>(
@@ -1091,10 +1149,10 @@ export const MessageInput = memo(function MessageInput({
                 // Typing with the keyboard up needs the room more than the
                 // queue; editing a queued item is the exception (its own
                 // field is up).
-                collapseNow={!!isKeyboardVisible && !editingFollowUpId}
+                collapseNow={!!isKeyboardVisible && !followUpEdit}
                 actingOn={actingOn}
-                editingFollowUpId={editingFollowUpId}
-                editingFollowUpContent={editingFollowUpContent}
+                editingFollowUpId={followUpEdit?.id ?? null}
+                editingFollowUpContent={followUpEdit?.content ?? ''}
                 handleFollowUpAction={followUpAction}
                 beginEditingFollowUp={beginEditFollowUp}
                 saveFollowUpEdit={saveEditedFollowUp}

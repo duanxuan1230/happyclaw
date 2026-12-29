@@ -201,6 +201,7 @@ export interface AgentBuilderPersistedInput {
   is_from_me: number;
   source_kind: string | null;
   automation_run_id: string | null;
+  attachments?: string | null;
 }
 
 /**
@@ -272,9 +273,28 @@ function batchNamedBy(
   return (batch) => batch.every((turn) => turn.runtimeTurnId === runtimeTurnId);
 }
 
+/** A Worker's report among a session's inputs (multi-task mode). */
+export interface WorkReportInput {
+  itemId: string;
+  /** The Worker handed back a finished result. */
+  ready: boolean;
+}
+
+/** Who a delegating turn that has Worker reports in flight speaks for. */
+export type DelegationTurn =
+  /** The owner's own input in the named batch, which the delegation answers. */
+  | { by: 'owner'; input: { chatJid: string; messageId: string } }
+  /**
+   * The items the named batch reports finished, and those of every report in
+   * flight. No items: the turn answers reports but may not go on from them.
+   */
+  | { by: 'report'; itemIds: string[]; inFlightItemIds: string[] };
+
 export class AgentBuilderTurnRegistry {
   private readonly active = new Map<string, AgentBuilderTurnContext[]>();
   private readonly queued = new Map<string, AgentBuilderTurnContext[][]>();
+  /** Batches the runner dropped, oldest first (see stopBatch). */
+  private readonly stopped = new Map<string, AgentBuilderTurnContext[][]>();
 
   set(
     folder: string,
@@ -302,6 +322,7 @@ export class AgentBuilderTurnRegistry {
       batch.map((turn) => ({ ...turn })),
     );
     this.queued.delete(folder);
+    this.stopped.delete(folder);
   }
 
   enqueueBatch(folder: string, batch: AgentBuilderTurnContext[]): void {
@@ -335,6 +356,11 @@ export class AgentBuilderTurnRegistry {
       );
     if (!recognized) return [];
 
+    // One per completed turn, as when a stopped batch kept the active slot:
+    // no request is accepted earlier than it was then.
+    const stopped = (this.stopped.get(folder) ?? []).slice(1);
+    if (stopped.length > 0) this.stopped.set(folder, stopped);
+    else this.stopped.delete(folder);
     this.active.delete(folder);
     const remaining = queued
       .map((batch) => batch.filter((turn) => !completedKeys.has(key(turn))))
@@ -346,9 +372,39 @@ export class AgentBuilderTurnRegistry {
     return (next ?? []).map((turn) => ({ ...turn }));
   }
 
+  /**
+   * The runner dropped the turn of these inputs (a stop or a steer) and will
+   * report no completion for it: what it runs now is the next delivered
+   * batch. Only a batch holding one of these inputs is dropped, never one
+   * before or behind it.
+   *
+   * The dropped turn may have left requests behind, or a process that still
+   * writes them, and the turn id in a request is the runner's own claim. So
+   * a dropped batch keeps counting as delivered for every check but those of
+   * the active batch alone, whose requests must also carry a signature over
+   * their turn id (Workspace Memory writes, Owner Profile).
+   */
+  stopBatch(folder: string, messageIds: readonly string[]): void {
+    const isStopped = (batch: AgentBuilderTurnContext[]) =>
+      batch.some((turn) => messageIds.includes(turn.messageId));
+    const batches = [
+      this.active.get(folder) ?? [],
+      ...(this.queued.get(folder) ?? []),
+    ];
+    const dropped = batches.filter(isStopped);
+    if (dropped.length === 0) return;
+    this.stopped.set(folder, [...(this.stopped.get(folder) ?? []), ...dropped]);
+    const [next, ...queued] = batches.filter((batch) => !isStopped(batch));
+    if (next) this.active.set(folder, next);
+    else this.active.delete(folder);
+    if (queued.length > 0) this.queued.set(folder, queued);
+    else this.queued.delete(folder);
+  }
+
   delete(folder: string): void {
     this.active.delete(folder);
     this.queued.delete(folder);
+    this.stopped.delete(folder);
   }
 
   /**
@@ -374,6 +430,7 @@ export class AgentBuilderTurnRegistry {
 
   private deliveredBatches(folder: string): AgentBuilderTurnContext[][] {
     return [
+      ...(this.stopped.get(folder) ?? []),
       this.active.get(folder) ?? [],
       ...(this.queued.get(folder) ?? []),
     ].filter((batch) => batch.length > 0);
@@ -382,6 +439,11 @@ export class AgentBuilderTurnRegistry {
   /** The batch executing right now in this runtime scope (a copy). */
   activeBatch(folder: string): AgentBuilderTurnContext[] {
     return (this.active.get(folder) ?? []).map((turn) => ({ ...turn }));
+  }
+
+  /** The turns stopped before the active batch that still count (copies). */
+  stoppedTurns(folder: string): AgentBuilderTurnContext[] {
+    return (this.stopped.get(folder) ?? []).flat().map((turn) => ({ ...turn }));
   }
 
   /**
@@ -427,17 +489,15 @@ export class AgentBuilderTurnRegistry {
     ) => AgentBuilderPersistedInput | null,
     isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
   ): AgentBuilderTurnContext & { content: string } {
-    const active = this.active.get(folder);
-    if (!active?.length) {
+    const batches = this.deliveredBatches(folder);
+    // Nothing runs right after a stop: the turn just stopped is the last one.
+    const running = this.active.get(folder) ?? batches.at(-1);
+    if (!running?.length) {
       throw new Error(
         'Agent Builder requires an active owner conversation turn',
       );
     }
-    const allObservedTurns = [
-      ...active,
-      ...(this.queued.get(folder) ?? []).flat(),
-    ];
-    const inputs = allObservedTurns.map((turn) => ({
+    const inputs = batches.flat().map((turn) => ({
       turn,
       input: loadPersistedInput(turn.chatJid, turn.messageId),
     }));
@@ -455,13 +515,91 @@ export class AgentBuilderTurnRegistry {
         throw new Error('Only the Agent owner may use Agent Builder');
       }
     }
-    const current = inputs[active.length - 1];
+    const current = inputs.find(({ turn }) => turn === running.at(-1));
     if (!current?.input) {
       throw new Error(
         'Agent Builder requires an active owner conversation turn',
       );
     }
     return { ...current.turn, content: current.input.content };
+  }
+
+  /**
+   * What the batch `runtimeTurnId` names may delegate work for while Worker
+   * reports are among the inputs the runner holds. Only work_delegate asks:
+   * for every other owner gate such a turn is not the owner's own.
+   *
+   * Nothing when the runner holds any input that is neither the owner's own
+   * nor a report (a group member's, an automation's): it is in the turn's
+   * context.
+   */
+  delegationTurn(
+    folder: string,
+    runtimeTurnId: string | null | undefined,
+    loadPersistedInput: (
+      chatJid: string,
+      messageId: string,
+    ) => AgentBuilderPersistedInput | null,
+    isOwnerInput: (input: AgentBuilderPersistedInput) => boolean,
+    reportOf: (input: AgentBuilderPersistedInput) => WorkReportInput | null,
+  ): DelegationTurn | null {
+    if (!runtimeTurnId) return null;
+    const batches = this.deliveredBatches(folder);
+    const named = batches.findIndex(batchNamedBy(runtimeTurnId));
+    if (named < 0) return null;
+    const reports: (WorkReportInput & { batch: number })[] = [];
+    let ownerInput: AgentBuilderTurnContext | undefined;
+    let othersInput = false;
+    for (const [batch, turns] of batches.entries()) {
+      for (const turn of turns) {
+        const input = loadPersistedInput(turn.chatJid, turn.messageId);
+        const report =
+          input?.is_from_me === 0 &&
+          input.source_kind === 'work_item_input' &&
+          !isAutomationTurnInput(turn, input)
+            ? reportOf(input)
+            : null;
+        if (report) reports.push({ ...report, batch });
+        else if (
+          input?.is_from_me !== 0 ||
+          isUnattendedTurnInput(turn, input) ||
+          !isOwnerInput(input)
+        ) {
+          othersInput = true;
+        } else if (batch === named) ownerInput = turn;
+      }
+    }
+    // Each item's last report in the batch: a question may have been answered
+    // by the time the result came, and both are read together.
+    const answered = new Map(
+      reports
+        .filter((report) => report.batch === named)
+        .map((report) => [report.itemId, report.ready]),
+    );
+    if (ownerInput) {
+      // A report delivered behind it may be what the runner answers now: an
+      // earlier owner turn does not lend it a fresh start.
+      return othersInput || reports.some((report) => report.batch > named)
+        ? null
+        : {
+            by: 'owner',
+            input: {
+              chatJid: ownerInput.chatJid,
+              messageId: ownerInput.messageId,
+            },
+          };
+    }
+    if (answered.size === 0) return null;
+    // A stopped turn delegates nothing more, and only finished work goes on.
+    const mayGoOn =
+      !othersInput &&
+      named >= (this.stopped.get(folder)?.length ?? 0) &&
+      [...answered.values()].every((ready) => ready);
+    return {
+      by: 'report',
+      itemIds: mayGoOn ? [...answered.keys()] : [],
+      inFlightItemIds: reports.map((report) => report.itemId),
+    };
   }
 
   /**

@@ -15,11 +15,17 @@
  */
 import crypto from 'crypto';
 
+import type { DelegationTurn } from './agent-builder-turn-auth.js';
 import { checkBillingAccessFresh } from './billing.js';
 import { KeyedLockPool } from './capability-lock.js';
 import { channelConversationJid } from './channel-address.js';
-import { resolveChannelConversationKind } from './channel-conversation-kind.js';
 import {
+  isDirectChannelRoute,
+  resolveChannelConversationKind,
+} from './channel-conversation-kind.js';
+import {
+  cancelQueuedFollowUpsAtCutoff,
+  runImmediateTransaction,
   getAgent,
   getAgentBuilderInputMessage,
   getChannelMount,
@@ -28,7 +34,12 @@ import {
   getRegisteredGroupNames,
   getUserById,
   getWorkspaceWorkMode,
+  getGroupsByTargetAgent,
+  isInputStanding,
+  markInputCalledOff,
   listChannelMountsByWorkspace,
+  listQueuedFollowUps,
+  setMessageFollowUp,
 } from './db.js';
 import { getChannelType } from './im-channel.js';
 import { logger } from './logger.js';
@@ -36,7 +47,13 @@ import {
   createConversationSession,
   deleteConversationSession,
 } from './session-factory.js';
-import { copySessionModelSelection } from './session-model-service.js';
+import {
+  copySessionModelSelection,
+  resolveDelegatedModelChoice,
+  resolveSessionRunModel,
+  setNewSessionModelChoice,
+  type SessionModelChoice,
+} from './session-model-service.js';
 import {
   createSessionWorktree,
   WorktreeUnavailableError,
@@ -67,11 +84,14 @@ import {
   getWorkItem,
   getWorkItemByAgent,
   getWorkItemBySource,
+  delegatedCounts,
+  countDelegatedWorkItemsOfInput,
   countOpenDelegatedWorkItems,
   countWorkItemsByChannel,
   findSubscribedWorkItems,
   getWorkItemBySeq,
   hasDelegatedWorkItems,
+  listAnsweredDelegatedWorkers,
   listOpenDelegatedWorkItems,
   getWorkItemReply,
   hasWorkEvent,
@@ -80,6 +100,7 @@ import {
   isWorkItemReplyMessage,
   listPendingWorkItemReplies,
   getLastWorkReport,
+  lastWorkerInputId,
   listWorkDecisions,
   listWorkEvents,
   listWorkItems,
@@ -102,16 +123,21 @@ import {
   laneJidOf,
   queueTeamReply,
 } from './work-item-runtime.js';
+import { getUsageLimitWait } from './runtime-state-store.js';
+import { agentIdOfJid } from './utils.js';
 import type { TeamMountView, WorkItemDetail } from './work-items.js';
 import {
   admitMessage,
   countImWords,
   DELEGATE_CONTEXT_CHAR_LIMIT,
   DELEGATE_FILES_LIMIT,
+  DELEGATE_MODEL_CHAR_LIMIT,
   DELEGATE_FOLLOWUP_CHAR_LIMIT,
   DELEGATE_TASK_CHAR_LIMIT,
+  DELEGATED_MAX_CHAIN_DEPTH,
   DELEGATED_OPEN_PER_SESSION,
   DELEGATED_OPEN_PER_WORKSPACE,
+  DELEGATED_PER_REQUEST,
   DELEGATED_REPORT_STATES,
   deriveWorkStage,
   imTextLimitError,
@@ -133,6 +159,7 @@ import {
   type WorkDecision,
   type WorkDecisionKind,
   type WorkDelegateResult,
+  type WorkFollowupResult,
   type WorkItem,
   type WorkItemStatus,
   type WorkIpcType,
@@ -992,6 +1019,11 @@ export interface WorkIpcCaller {
    * `input` is that batch's last input (null when no batch is named).
    */
   ownerTurn?: (inputTurnId: string | null) => OwnerTurn | null;
+  /**
+   * work_delegate only: who the turn speaks for when it is not purely the
+   * owner's because Worker reports are among the inputs the runner holds.
+   */
+  reportedTurn?: (inputTurnId: string | null) => DelegationTurn | null;
 }
 
 /** The workspace owner's own turn, as the host judged it. */
@@ -1955,6 +1987,10 @@ function recordReport(
     kind: 'report',
     state,
     text: summary,
+    triggerMessageId:
+      item.origin === 'delegated' && state === 'blocked'
+        ? lastWorkerInputId(laneJidOf(item.workspaceJid, item.agentId))
+        : null,
     now: now(),
   });
   void getWorkItemRuntimeHooks()
@@ -2187,7 +2223,10 @@ const DELEGATION_ERRORS = {
   singleTask: '当前工作区是单任务模式，不能派出后台任务；请在当前会话里完成。',
   notOwner:
     '只有工作区主人亲自发起的对话可以派出后台任务；请在当前会话里完成。',
-  limit: `后台任务已达上限（每个会话最多 ${DELEGATED_OPEN_PER_SESSION} 个、每个工作区最多 ${DELEGATED_OPEN_PER_WORKSPACE} 个同时进行）；请等已有任务完成，或在当前会话里完成。`,
+  limit: (perSession: number, perWorkspace: number) =>
+    `后台任务已达上限（每个会话最多 ${perSession} 个、每个工作区最多 ${perWorkspace} 个同时进行）；请等已有任务完成，或在当前会话里完成。`,
+  openLimit: (perSession: number, perWorkspace: number) =>
+    `未结束的后台任务已达上限（每个会话最多 ${perSession} 个、每个工作区最多 ${perWorkspace} 个，含等待回答的任务），请先完成或停止已有任务。`,
   billing: '当前额度不足，不能派出后台任务。',
   ended: '这个后台任务已经结束。',
   notFound: (item: string) => `没有找到这个后台任务：${item}。`,
@@ -2195,7 +2234,274 @@ const DELEGATION_ERRORS = {
     '只有工作区主人亲自发起的对话可以停止或跟进后台任务；请把用户的意思转告主人。',
   worktree: '独立 worktree 会话暂不支持派出后台任务；请在当前会话里完成。',
   stoppedBeforeStart: '这个后台任务在 Worker 启动前已被停止，没有开始执行。',
+  reportTurn:
+    '处理后台任务回报的这一轮不能再派出任务；先把结果汇报给用户，由用户决定下一步。',
+  chainDepthLimit: (maxDepth: number) =>
+    `连续续派已达上限（最多 ${maxDepth} 次）；先把目前的结果汇报给用户，需要用户再发一条消息才能继续派出。`,
+  requestLimit: `用户这一次请求累计派出的后台任务已达上限（${DELEGATED_PER_REQUEST} 个）；先把目前的结果汇报给用户，需要用户再发一条消息才能继续派出。`,
 };
+
+const MAX_CONFIGURABLE_CHAIN_DEPTH = 20;
+const MAX_CONFIGURABLE_OPEN_PER_SESSION = 20;
+const MAX_CONFIGURABLE_OPEN_PER_WORKSPACE = 50;
+
+function parsePositiveIntEnv(
+  name: string,
+  fallback: number,
+  max: number,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  if (value < 1) return fallback;
+  return Math.min(value, max);
+}
+
+function delegatedOpenPerSession(): number {
+  return parsePositiveIntEnv(
+    'DELEGATED_OPEN_PER_SESSION',
+    DELEGATED_OPEN_PER_SESSION,
+    MAX_CONFIGURABLE_OPEN_PER_SESSION,
+  );
+}
+
+function delegatedOpenPerWorkspace(
+  perSession = delegatedOpenPerSession(),
+): number {
+  return parsePositiveIntEnv(
+    'DELEGATED_OPEN_PER_WORKSPACE',
+    Math.max(DELEGATED_OPEN_PER_WORKSPACE, perSession),
+    MAX_CONFIGURABLE_OPEN_PER_WORKSPACE,
+  );
+}
+
+function delegatedCapacity(workspaceJid: string, originAgentId: string) {
+  const perSession = delegatedOpenPerSession();
+  const perWorkspace = delegatedOpenPerWorkspace(perSession);
+  const session = delegatedCounts({ originAgentId });
+  const workspace = delegatedCounts({ workspaceJid });
+  return {
+    perSession,
+    perWorkspace,
+    activeFull:
+      session.active >= perSession || workspace.active >= perWorkspace,
+    openFull:
+      session.open >= 2 * perSession || workspace.open >= 2 * perWorkspace,
+  };
+}
+
+function blockedWorker(laneJid: string): WorkItem | undefined {
+  const agentId = agentIdOfJid(laneJid);
+  const item = agentId ? getWorkItemByAgent(agentId) : undefined;
+  return item?.origin === 'delegated' &&
+    item.status === 'open' &&
+    item.lastReport === 'blocked' &&
+    laneJidOf(item.workspaceJid, item.agentId) === laneJid
+    ? item
+    : undefined;
+}
+
+/** Neither the warm queue nor a cold release (including restart and steer)
+ * may consume an answer before the worker has its slot back. */
+export function isBlockedDelegatedWorker(laneJid: string): boolean {
+  return !!blockedWorker(laneJid);
+}
+
+/** Same synchronous check-and-write as delegate's insert, before any wake
+ * or await. An already open item never needs a second open/request slot. */
+function resumeWorker(item: WorkItem): boolean {
+  if (!originSessionOf(item) || !hasWorkerSession(item)) return false;
+  broadcast(patchItem(item, { lastReport: 'progress', attention: null }));
+  return true;
+}
+
+/** A slot was reserved for a queued answer but the worker has not received
+ * it yet. Only undo this synthetic progress, never progress the worker
+ * reported or a turn whose answer already left the queue. */
+function restoreUnansweredQuestion(item: WorkItem): boolean {
+  if (
+    item.origin !== 'delegated' ||
+    item.status !== 'open' ||
+    item.lastReport !== 'progress'
+  )
+    return false;
+  const report = getLastWorkReport(item.id);
+  if (report?.state !== 'blocked' || !report.triggerMessageId) return false;
+  const lane = laneJidOf(item.workspaceJid, item.agentId);
+  if (
+    listQueuedFollowUps(lane).length ||
+    lastWorkerInputId(lane) !== report.triggerMessageId ||
+    getUsageLimitWait(lane)?.state === 'resumed'
+  )
+    return false;
+  broadcast(
+    patchItem(item, { lastReport: 'blocked', attention: item.lastSummary }),
+  );
+  return true;
+}
+
+export function restoreCancelledWorkerAnswer(laneJid: string): void {
+  const agentId = agentIdOfJid(laneJid);
+  const item = agentId ? getWorkItemByAgent(agentId) : undefined;
+  if (item && restoreUnansweredQuestion(item))
+    resumeAnsweredWorkers(item.workspaceJid);
+}
+
+/** Hand slots to the oldest eligible answers before any fresh delegation.
+ * A full origin session must not hold up another session in the workspace. */
+function resumeAnsweredWorkers(workspaceJid: string): void {
+  const waiting = listAnsweredDelegatedWorkers(workspaceJid);
+  if (!waiting.length) return;
+  const perSession = delegatedOpenPerSession();
+  let available =
+    delegatedOpenPerWorkspace(perSession) -
+    delegatedCounts({ workspaceJid }).active;
+  const active = new Map<string, number>();
+  for (const item of waiting) {
+    if (available <= 0) break;
+    const originAgentId = item.originAgentId;
+    if (!originAgentId) continue;
+    const used =
+      active.get(originAgentId) ?? delegatedCounts({ originAgentId }).active;
+    active.set(originAgentId, used);
+    const laneJid = laneJidOf(workspaceJid, item.agentId);
+    if (
+      used >= perSession ||
+      getUsageLimitWait(laneJid)?.state === 'waiting' ||
+      !resumeWorker(item)
+    )
+      continue;
+    available--;
+    active.set(originAgentId, used + 1);
+    getWorkItemRuntimeHooks().resumeWorker(laneJid);
+  }
+}
+
+/** Direct Web/IM input, or replay after a crash between store and admission.
+ * A full worker keeps the original messages and their ingest order. */
+export function admitDelegatedWorkerInput(
+  laneJid: string,
+  messageIds: readonly string[],
+  mode: 'queue' | 'steer' = 'queue',
+): boolean {
+  const item = blockedWorker(laneJid);
+  if (!item) return true;
+  if (
+    item.originAgentId &&
+    !delegatedCapacity(item.workspaceJid, item.originAgentId).activeFull &&
+    resumeWorker(item)
+  )
+    return true;
+  for (const id of messageIds) {
+    setMessageFollowUp(laneJid, id, { mode, status: 'queued' });
+  }
+  return false;
+}
+
+function delegatedMaxChainDepth(): number {
+  const raw = process.env.DELEGATED_MAX_CHAIN_DEPTH?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return DELEGATED_MAX_CHAIN_DEPTH;
+  return Math.min(Number(raw), MAX_CONFIGURABLE_CHAIN_DEPTH);
+}
+
+function chainDepthOf(item: WorkItem | undefined): number {
+  return item?.mandate.delegationDepth ?? 0;
+}
+
+/** The Web, or a direct chat. */
+function isPrivateRoute(jid: string): boolean {
+  return (
+    jid.startsWith('web:') || isDirectChannelRoute(jid, getRegisteredGroup)
+  );
+}
+
+/**
+ * Whether the turn that answers `item`'s report may delegate the next stage.
+ * Only finished work goes on: a stop, a failure or a question is the owner's
+ * to answer. Only while the request stands: stopping its turn or recalling
+ * it calls it off (endDelegatingRequests). And only where nobody else speaks:
+ * in a session a group writes to, its members' words are in the context the
+ * turn would act on.
+ */
+function mayContinueFrom(
+  item: WorkItem | undefined,
+): item is WorkItem & { originAgentId: string; originInputId: string } {
+  if (
+    item?.origin !== 'delegated' ||
+    item.outcome !== 'completed' ||
+    !item.originAgentId ||
+    !item.originInputId ||
+    !item.mandate.requesterIsOwner ||
+    !isPrivateRoute(item.sourceRouteJid) ||
+    !isInputStanding(item.channelJid, item.originInputId)
+  ) {
+    return false;
+  }
+  const kind = getAgent(item.originAgentId)?.source_kind;
+  return (
+    kind !== 'native_thread' &&
+    kind !== 'feishu_thread' &&
+    getGroupsByTargetAgent(item.originAgentId).every(({ jid }) =>
+      isPrivateRoute(jid),
+    )
+  );
+}
+
+/**
+ * The item whose request a turn answering reports continues, and how deep
+ * the next one is. Every report it answers must allow it; the depth counts
+ * from the deepest report in flight, so naming a shallower one gains nothing.
+ */
+function requireContinuableReports(
+  lane: DelegatingLane,
+  turn: DelegationTurn & { by: 'report' },
+) {
+  const maxDepth = delegatedMaxChainDepth();
+  const parents = turn.itemIds.map((id) => {
+    const item = getWorkItem(id);
+    return maxDepth > 0 &&
+      mayContinueFrom(item) &&
+      item.originAgentId === lane.agentId
+      ? item
+      : fail(DELEGATION_ERRORS.reportTurn);
+  });
+  const parent = parents.at(-1) ?? fail(DELEGATION_ERRORS.reportTurn);
+  const depth =
+    1 +
+    Math.max(
+      ...turn.inFlightItemIds.map((id) => chainDepthOf(getWorkItem(id))),
+    );
+  if (depth > maxDepth) fail(DELEGATION_ERRORS.chainDepthLimit(maxDepth));
+  return { parent, depth };
+}
+
+/**
+ * The owner stopped the turns of these inputs of a session, or recalled them:
+ * what they asked for ends here. A stopped turn that answered a report calls
+ * off the request the report belongs to. Workers already at work go on and
+ * their reports are relayed as usual, but no turn delegates on from them.
+ * Kept on the input itself, so it outlives a restart.
+ */
+export function endDelegatingRequests(
+  laneJid: string,
+  inputIds: readonly string[],
+): void {
+  const agentId = agentIdOfJid(laneJid);
+  const agent = agentId ? getAgent(agentId) : undefined;
+  if (
+    !agent ||
+    !mayDelegateWork(agent) ||
+    (getWorkspaceWorkMode(agent.group_folder) !== 'multi' &&
+      !hasDelegatedWorkItems(agent.id))
+  ) {
+    return;
+  }
+  for (const inputId of inputIds) {
+    const input = getAgentBuilderInputMessage(laneJid, inputId);
+    const item = input && delegatedItemOfReport(input);
+    markInputCalledOff(laneJid, item?.originInputId ?? inputId);
+  }
+}
 
 /** Why a delegated item stopped: its event text, and what its session reads. */
 type DelegatedStopCause =
@@ -2213,6 +2519,15 @@ const DELEGATED_STOP_REASON: Record<DelegatedStopCause, string> = {
 
 const WORKER_GONE_REPORT = 'Worker 会话已不存在，任务没有完成。';
 const WORKER_NO_RESULT_REPORT = 'Worker 结束了这一轮，但没有交回结果。';
+const WORKER_NUDGE_TEXT =
+  '你这一轮结束了，但没有用 work_report 交回结果。请现在调用 work_report：做完了交 ready（附结果摘要和产物位置），做不下去交 failed（写明原因和已完成的部分），需要用户决定交 blocked。还有工作没做完就继续做，做完再交。';
+/** The longest excerpt of a worker's last words in a turn without a report. */
+const WORKER_FINAL_EXCERPT_CHARS = 500;
+
+/** The id of an item's one reminder to hand back a result. */
+export function workerNudgeMessageId(workItemId: string): string {
+  return `work-nudge-${workItemId}`;
+}
 
 // One delegation at a time per workspace, so concurrent calls cannot pass
 // the open-item limits together. The checks and the item's insert run with
@@ -2290,10 +2605,18 @@ interface DelegatedReportCandidate {
 export function isDelegatedReportInput(
   input: DelegatedReportCandidate,
 ): boolean {
-  if (input.source_kind !== 'work_item_input') return false;
+  return !!delegatedItemOfReport(input);
+}
+
+/** The delegated item an input reports on, if it is such a report. */
+function delegatedItemOfReport(
+  input: DelegatedReportCandidate,
+): WorkItem | undefined {
+  if (input.source_kind !== 'work_item_input') return undefined;
   const header = readTeamInput(input.attachments);
   const id = header?.tag === 'work_report' ? header.facts?.workItemId : null;
-  return !!id && getWorkItem(id)?.origin === 'delegated';
+  const item = id ? getWorkItem(id) : undefined;
+  return item?.origin === 'delegated' ? item : undefined;
 }
 
 /**
@@ -2418,6 +2741,8 @@ function parseDelegateRequest(payload: Record<string, unknown>): {
   task: string;
   context: string | null;
   files: string[];
+  model: string | null;
+  effort: string | null;
 } {
   const title = requireText(payload.title, 'title', WORK_TITLE_CHAR_LIMIT);
   const task = requireText(payload.task, 'task', DELEGATE_TASK_CHAR_LIMIT);
@@ -2441,7 +2766,13 @@ function parseDelegateRequest(payload: Record<string, unknown>): {
       fail(`files is limited to ${DELEGATE_FILES_LIMIT} paths.`);
     }
   }
-  return { title, task, context, files };
+  const model = boundedText(payload.model, 'model', DELEGATE_MODEL_CHAR_LIMIT);
+  const effort = boundedText(
+    payload.effort,
+    'effort',
+    DELEGATE_MODEL_CHAR_LIMIT,
+  );
+  return { title, task, context, files, model, effort };
 }
 
 /**
@@ -2482,39 +2813,88 @@ async function handleWorkDelegate(
   // the input it answers, which the item's reports go back to.
   return delegationLocks.withLocks([workspaceJid], () => {
     const lane = requireDelegatingLane(caller, 'delegate');
-    const origin = caller.ownerTurn?.(
-      stringField(payload.inputTurnId) || null,
-    )?.input;
-    if (!origin || origin.chatJid !== lane.laneJid) {
-      fail(DELEGATION_ERRORS.notOwner);
+    const inputTurnId = stringField(payload.inputTurnId) || null;
+    const origin = caller.ownerTurn?.(inputTurnId)?.input;
+    if (origin?.chatJid === lane.laneJid) {
+      return delegate(lane, request, origin);
     }
-    return delegate(lane, request, origin);
+    const turn = caller.reportedTurn?.(inputTurnId);
+    if (turn?.by === 'owner' && turn.input.chatJid === lane.laneJid) {
+      return delegate(lane, request, turn.input);
+    }
+    if (turn?.by === 'report') {
+      const { parent, depth } = requireContinuableReports(lane, turn);
+      return delegate(
+        lane,
+        request,
+        { chatJid: lane.laneJid, messageId: parent.originInputId },
+        { depth, sourceRouteJid: parent.sourceRouteJid },
+      );
+    }
+    fail(DELEGATION_ERRORS.notOwner);
   });
+}
+
+/** The workspace's owner while the billing gate lets their sessions run. */
+function billableOwner(workspace: RegisteredGroup | undefined) {
+  const owner = workspace?.created_by
+    ? getUserById(workspace.created_by)
+    : undefined;
+  return owner?.status === 'active' &&
+    checkBillingAccessFresh(owner.id, owner.role).allowed
+    ? owner
+    : undefined;
 }
 
 async function delegate(
   lane: DelegatingLane,
   request: ReturnType<typeof parseDelegateRequest>,
   origin: DelegationOriginInput,
+  /** Set when a turn answering a report continues the owner's request. */
+  continues?: { depth: number; sourceRouteJid: string },
 ): Promise<WorkDelegateResult> {
+  resumeAnsweredWorkers(lane.workspaceJid);
+  const { perSession, perWorkspace, activeFull, openFull } = delegatedCapacity(
+    lane.workspaceJid,
+    lane.agentId,
+  );
+  if (activeFull) {
+    fail(DELEGATION_ERRORS.limit(perSession, perWorkspace));
+  }
+  if (openFull) {
+    fail(DELEGATION_ERRORS.openLimit(2 * perSession, 2 * perWorkspace));
+  }
   if (
-    countOpenDelegatedWorkItems({ originAgentId: lane.agentId }) >=
-      DELEGATED_OPEN_PER_SESSION ||
-    countOpenDelegatedWorkItems({ workspaceJid: lane.workspaceJid }) >=
-      DELEGATED_OPEN_PER_WORKSPACE
+    countDelegatedWorkItemsOfInput(lane.agentId, origin.messageId) >=
+    DELEGATED_PER_REQUEST
   ) {
-    fail(DELEGATION_ERRORS.limit);
+    fail(DELEGATION_ERRORS.requestLimit);
   }
   // The billing gate every run of the owner passes.
-  const owner = lane.workspace.created_by
-    ? getUserById(lane.workspace.created_by)
-    : undefined;
-  if (
-    !owner ||
-    owner.status !== 'active' ||
-    !checkBillingAccessFresh(owner.id, owner.role).allowed
-  ) {
-    fail(DELEGATION_ERRORS.billing);
+  const owner = billableOwner(lane.workspace);
+  if (!owner) fail(DELEGATION_ERRORS.billing);
+  // A model named for the Worker is checked before anything is made.
+  let modelChoice: SessionModelChoice | null = null;
+  if (request.model || request.effort) {
+    const resolved = resolveDelegatedModelChoice(
+      lane.workspace,
+      lane.agentId,
+      { model: request.model, effort: request.effort },
+      owner,
+    );
+    if (!resolved.ok) {
+      const MAX_LISTED_MODELS = 30;
+      const preview =
+        resolved.models.length > MAX_LISTED_MODELS
+          ? `${resolved.models.slice(0, MAX_LISTED_MODELS).join('、')} 等共 ${resolved.models.length} 个`
+          : resolved.models.join('、');
+      fail(
+        resolved.models.length > 0
+          ? `${resolved.error}\n可选模型：${preview}`
+          : resolved.error,
+      );
+    }
+    modelChoice = resolved.choice;
   }
   const originRow = getAgentBuilderInputMessage(lane.laneJid, origin.messageId);
   // The item before its session: a crash in between leaves an item without
@@ -2528,7 +2908,8 @@ async function delegate(
     agentId,
     title: request.title,
     sourceMessageId: `delegate:${crypto.randomUUID()}`,
-    sourceRouteJid: originRow?.source_jid || lane.laneJid,
+    sourceRouteJid:
+      continues?.sourceRouteJid || originRow?.source_jid || lane.laneJid,
     mandate: {
       strength: 'explicit',
       requesterImId: null,
@@ -2538,6 +2919,7 @@ async function delegate(
       matchedRules: [],
       settingsVersion: 0,
       writable: true,
+      ...(continues ? { delegationDepth: continues.depth } : {}),
     },
     now: now(),
     delegatedBy: { agentId: lane.agentId, inputId: origin.messageId },
@@ -2555,6 +2937,7 @@ async function delegate(
       broadcast(
         endItem(current, 'failed', { lastSummary: `派出失败：${reason}` }),
       );
+      resumeAnsweredWorkers(current.workspaceJid);
     }
     discardSession(lane.workspaceJid, lane.workspace, agentId);
     return fail(`Could not start the delegated task: ${reason}`);
@@ -2569,8 +2952,18 @@ async function delegate(
       sessionId: agentId,
       sourceKind: 'work_item',
     });
-    // The Worker runs on the model its delegating session has chosen now.
-    copySessionModelSelection(lane.workspace.folder, lane.agentId, agentId);
+    if (modelChoice) {
+      // The model the delegation named, on the session's connection.
+      setNewSessionModelChoice(
+        lane.workspace.folder,
+        agentId,
+        modelChoice,
+        owner.id,
+      );
+    } else {
+      // The Worker runs on the model its delegating session has chosen now.
+      copySessionModelSelection(lane.workspace.folder, lane.agentId, agentId);
+    }
   } catch (error) {
     abandon(error);
   }
@@ -2617,7 +3010,22 @@ async function delegate(
     'Work delegated',
   );
   broadcast(item);
-  return { workItemId: item.id, seq: item.seq };
+  return {
+    workItemId: item.id,
+    seq: item.seq,
+    ...(request.model || request.effort
+      ? workerRunModel(lane.workspace, agentId)
+      : {}),
+  };
+}
+
+/** The model and effort a Worker runs on, picked or followed. */
+function workerRunModel(
+  workspace: RegisteredGroup,
+  agentId: string,
+): { model: string | null; effort: string | null } {
+  const { model, effort } = resolveSessionRunModel(workspace, agentId);
+  return { model, effort };
 }
 
 function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
@@ -2630,6 +3038,7 @@ function handleWorkDelegations(caller: WorkIpcCaller): DelegatedWorkSummary[] {
     lastReport: item.lastReport,
     lastSummary: item.lastSummary,
     createdAt: item.createdAt,
+    ...workerRunModel(lane.workspace, item.agentId),
   }));
 }
 
@@ -2644,35 +3053,49 @@ function handleWorkStop(
 function handleWorkFollowup(
   caller: WorkIpcCaller,
   payload: Record<string, unknown>,
-): Record<string, never> {
+): WorkFollowupResult {
   const item = requireOpenDelegatedItem(caller, payload);
   const message = requireText(
     payload.message,
     'message',
     DELEGATE_FOLLOWUP_CHAR_LIMIT,
   );
+  if (payload.steer !== undefined && typeof payload.steer !== 'boolean') {
+    fail('steer must be a boolean.');
+  }
+  const steer = payload.steer === true;
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'input',
     text: message,
     now: now(),
   });
-  // The question it was blocked on is answered (or overtaken): the item is
-  // working again, no longer waiting for a person.
-  const updated =
-    item.attention || item.lastReport === 'blocked'
-      ? patchItem(item, {
-          attention: null,
-          ...(item.lastReport === 'blocked'
-            ? { lastReport: 'progress' as const }
-            : {}),
-        })
-      : item;
-  injectTeamInput({
+  const admitted = injectWorkerFollowup(
+    item,
+    `work-followup-${item.id}-${eventId}`,
+    message,
+    steer,
+  );
+  if (item.lastReport !== 'blocked') broadcast(item);
+  // A worker waiting out a usage limit takes no input until the reset.
+  const waiting =
+    getUsageLimitWait(laneJidOf(item.workspaceJid, item.agentId))?.state ===
+    'waiting';
+  return { delivery: waiting ? 'waiting' : (admitted ?? 'queued') };
+}
+
+/** Put a follow-up into the session of a delegated item's worker. */
+function injectWorkerFollowup(
+  item: WorkItem,
+  messageId: string,
+  content: string,
+  steer = false,
+) {
+  return injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: item.agentId,
-    messageId: `work-followup-${item.id}-${eventId}`,
-    content: message,
+    messageId,
+    content,
     item: {
       tag: 'work_followup',
       attrs: [
@@ -2682,9 +3105,42 @@ function handleWorkFollowup(
       ],
       facts: { workItemId: item.id },
     },
+    ...(steer ? { mode: 'steer' as const } : {}),
+    admitWorkerInput: (laneJid, id) =>
+      admitDelegatedWorkerInput(laneJid, [id], steer ? 'steer' : 'queue'),
   });
-  broadcast(updated);
-  return {};
+}
+
+/** A worker can finish the very turn that asked a question. Withdraw only
+ * answers still in its queue at that cutoff, atomically with the terminal
+ * write so startup can never replay them. A later Web input is unrelated.
+ * Deletions can wrap the stop in a transaction: notify only after commit. */
+function finishWithQueuedAnswers<T>(item: WorkItem, finish: () => T) {
+  const lane = laneJidOf(item.workspaceJid, item.agentId);
+  const at = now();
+  const { result, cancelled } = runImmediateTransaction(() => ({
+    result: finish(),
+    cancelled: cancelQueuedFollowUpsAtCutoff(lane, at),
+  }));
+  return {
+    result,
+    notify: () => {
+      for (const input of cancelled)
+        getWorkItemRuntimeHooks().workerAnswerCancelled(lane, input, at);
+    },
+  };
+}
+
+function finishWorker(
+  item: WorkItem,
+  outcome: 'failed' | 'completed',
+  patch: WorkItemPatch,
+): WorkItem {
+  const { result, notify } = finishWithQueuedAnswers(item, () =>
+    endItem(item, outcome, patch),
+  );
+  notify();
+  return result;
 }
 
 /**
@@ -2709,22 +3165,30 @@ function handleDelegatedReport(
       `summary is limited to ${WORK_SUMMARY_CHAR_LIMIT} characters; put a longer result in a file and give its path.`,
     );
   }
+  // A late progress report from the turn that asked the question cannot
+  // take a slot back. Only delivery of a new input may do that.
+  if (state === 'progress' && item.lastReport === 'blocked') {
+    fail('This work item is waiting for an answer.');
+  }
   const patch: WorkItemPatch = { lastReport: state, lastSummary: summary };
   let updated: WorkItem;
-  if (state === 'ready') {
-    updated = endItem(item, 'completed', { ...patch, attention: null });
-  } else if (state === 'failed') {
-    updated = endItem(item, 'failed', { ...patch, attention: null });
+  if (state === 'ready' || state === 'failed') {
+    updated = finishWorker(item, state === 'ready' ? 'completed' : 'failed', {
+      ...patch,
+      attention: null,
+    });
   } else if (state === 'blocked') {
     updated = patchItem(item, { ...patch, attention: summary });
   } else {
     updated = patchItem(item, patch);
   }
   const eventId = recordReport(item, state, summary);
+  broadcast(updated);
   if (state !== 'progress') {
+    // A follow-up can already be queued when the worker reports blocked.
+    resumeAnsweredWorkers(item.workspaceJid);
     reportToOrigin(updated, { eventId, state, text: summary });
   }
-  broadcast(updated);
   return {};
 }
 
@@ -2747,6 +3211,13 @@ function reportToOrigin(
     );
     return;
   }
+  // Present only while the turn answering this report may delegate on.
+  const depth = chainDepthOf(item);
+  const maxDepth = delegatedMaxChainDepth();
+  const chain: [string, string][] =
+    report.state === 'ready' && depth < maxDepth && mayContinueFrom(item)
+      ? [['chain', `${depth}/${maxDepth}`]]
+      : [];
   injectTeamInput({
     workspaceJid: item.workspaceJid,
     agentId: origin.id,
@@ -2765,6 +3236,7 @@ function reportToOrigin(
         ['id', item.id],
         ['title', item.title],
         ['state', report.state],
+        ...chain,
       ],
       facts: { workItemId: item.id },
     },
@@ -2782,9 +3254,19 @@ function stopDelegatedItem(
   item: WorkItem,
   cause: DelegatedStopCause,
 ): () => WorkItemView {
-  const { stopped, eventId } = endStopped(item, cause);
+  const {
+    result: { stopped, eventId },
+    notify,
+  } = finishWithQueuedAnswers(item, () => {
+    getWorkItemRuntimeHooks().cancelReleasedWorkerAnswers(
+      laneJidOf(item.workspaceJid, item.agentId),
+    );
+    return endStopped(item, cause);
+  });
   return () => {
+    notify();
     if (cause !== 'session_deleted') stopWorkerLane(item);
+    resumeAnsweredWorkers(item.workspaceJid);
     // The delegating session hears of a stop it did not make itself: one it
     // asked for with work_stop needs no report, which would only cost a turn.
     if (cause !== 'origin_deleted' && cause !== 'work_stop') {
@@ -2805,9 +3287,19 @@ function stopDelegatedItem(
   };
 }
 
-/** End a delegated item failed, and tell its delegating session why. */
-function failDelegatedItem(item: WorkItem, text: string): void {
-  const failed = endItem(item, 'failed', { attention: null });
+/**
+ * End a delegated item failed, and tell its delegating session why, with
+ * what its worker said when it was reminded to report: the result it never
+ * handed back is often there.
+ */
+function failDelegatedItem(item: WorkItem, reason: string): void {
+  const reminded = listWorkEvents(item.id, 1000).find(
+    (event) => event.kind === 'reminder',
+  )?.text;
+  const text = reminded
+    ? `${reason}\n\n提醒它交回结果之前，${reminded}`
+    : reason;
+  const failed = finishWorker(item, 'failed', { attention: null });
   const eventId = recordWorkEvent({
     workItemId: item.id,
     kind: 'report',
@@ -2815,6 +3307,7 @@ function failDelegatedItem(item: WorkItem, text: string): void {
     text,
     now: now(),
   });
+  resumeAnsweredWorkers(item.workspaceJid);
   reportToOrigin(failed, { eventId, state: 'failed', text });
   broadcast(failed);
 }
@@ -2822,24 +3315,61 @@ function failDelegatedItem(item: WorkItem, text: string): void {
 /**
  * A delegated worker's run ended without handing back a result.
  * `failure` null: its turn finished and nothing else waits for it, yet the
- * item is open and not waiting on a question (`blocked` is a result). A
- * string: the run failed for good (retries exhausted, a failure no replay
- * fixes, billing), and why. The item fails and its delegating session hears
- * so; a team worker, or an item already settled, is left alone.
+ * item is open and not waiting on a question (`blocked` is a result). The
+ * worker is reminded once; the next such turn fails the item. A string: the
+ * run failed for good (retries exhausted, a failure no replay fixes,
+ * billing), and why; the item fails at once. Its delegating session hears of
+ * a failure, with `finalText`, the turn's last words. A team worker, or an
+ * item already settled, is left alone.
  */
 export function failDelegatedWorkerRun(
   agentId: string,
   failure: string | null,
+  options: { finalText?: string | null } = {},
 ): void {
   const item = getWorkItemByAgent(agentId);
   if (item?.origin !== 'delegated' || item.status !== 'open') return;
   if (failure === null && item.lastReport === 'blocked') return;
+  // A turn that ended without a report is usually a model that closed with
+  // plain text: remind it once (the message id keeps it once, restarts too)
+  // before the item fails.
+  const lastWords = lastWordsOf(options.finalText);
+  if (failure === null && nudgeDelegatedWorker(item, lastWords)) return;
   failDelegatedItem(
     item,
     failure === null
-      ? WORKER_NO_RESULT_REPORT
+      ? `${WORKER_NO_RESULT_REPORT}${lastWords}`
       : `Worker 运行失败：${briefReason(failure)}`,
   );
+}
+
+/**
+ * Remind a worker to report, keeping what it said instead. False when it was
+ * reminded already, or the billing gate would refuse the turn.
+ */
+function nudgeDelegatedWorker(item: WorkItem, lastWords: string): boolean {
+  if (!billableOwner(getRegisteredGroup(item.workspaceJid))) return false;
+  const injected = injectWorkerFollowup(
+    item,
+    workerNudgeMessageId(item.id),
+    WORKER_NUDGE_TEXT,
+  );
+  if (!injected) return false;
+  recordWorkEvent({
+    workItemId: item.id,
+    kind: 'reminder',
+    text: lastWords,
+    now: now(),
+  });
+  return true;
+}
+
+/** A turn's final text as a report quotes it: its end; empty without any. */
+function lastWordsOf(finalText: string | null | undefined): string {
+  const chars = [...(finalText?.trim() ?? '')];
+  if (chars.length === 0) return '';
+  const excerpt = chars.slice(-WORKER_FINAL_EXCERPT_CHARS).join('');
+  return `它最后说：\n${chars.length > WORKER_FINAL_EXCERPT_CHARS ? '…' : ''}${excerpt}`;
 }
 
 /** The first line of an error, at most 200 characters. */
@@ -2855,13 +3385,21 @@ function briefReason(text: string): string {
  * hears so. No delegating session: the item stops, nobody to report to.
  */
 export function reconcileDelegatedWorkItems(): void {
+  const waiting = new Set<string>();
   for (const item of listOpenDelegatedWorkItems()) {
     if (!hasWorkerSession(item)) {
       failDelegatedItem(item, WORKER_GONE_REPORT);
     } else if (!originSessionOf(item)) {
       stopDelegatedItem(item, 'origin_deleted')();
+    } else if (
+      item.lastReport === 'blocked' ||
+      restoreUnansweredQuestion(item)
+    ) {
+      waiting.add(item.workspaceJid);
     }
   }
+  // The previous host may have committed a release but not run its wake.
+  for (const workspaceJid of waiting) resumeAnsweredWorkers(workspaceJid);
 }
 
 /** Run one team tool call; never throws. */

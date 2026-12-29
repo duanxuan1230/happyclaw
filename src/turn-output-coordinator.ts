@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { stripAgentInternalTags } from './utils.js';
+
 /**
  * User-visible delivery semantics are deliberately owned by the HappyClaw
  * host, not inferred from the fact that an MCP tool happened to run.
@@ -243,13 +245,16 @@ export class TurnOutputCoordinator {
     sdkResult: string | null | undefined,
   ): ResolvedPrimaryAnswer {
     const sdkText = sdkResult?.trim() ? sdkResult : null;
+    const stagedFinal = this.stagedFinal?.trim() ? this.stagedFinal : null;
     // Result.success.result is the SDK's authoritative answer. Never reject
-    // it based on a heuristic comparison with earlier process narration.
-    if (sdkText) {
+    // it based on a heuristic comparison with earlier process narration. One
+    // with nothing outside its <internal> blocks answers nobody, though: a
+    // final staged through send_message is the answer then.
+    if (sdkText && !(stagedFinal && !stripAgentInternalTags(sdkText))) {
       return { text: sdkText, source: 'sdk_final' };
     }
-    if (this.stagedFinal?.trim()) {
-      return { text: this.stagedFinal, source: 'mcp_final' };
+    if (stagedFinal) {
+      return { text: stagedFinal, source: 'mcp_final' };
     }
     if (this.answerCandidate.trim()) {
       return { text: this.answerCandidate, source: 'candidate' };
@@ -290,7 +295,7 @@ export interface ActiveTurnOutputCallbacks {
    * Called only for an acknowledged terminal/user-answer utterance. Progress
    * is still counted by the reply fuse, but must never settle the input turn.
    */
-  onUtteranceDelivered?: () => void;
+  onUtteranceDelivered?: (delivery: RecordDeliveredUtteranceInput) => void;
   /** Optional observability hook for progress/separate utterances. Unlike
    * onUtteranceDelivered this never settles or advances a durable input. */
   onNonTerminalDelivered?: () => void;
@@ -299,6 +304,11 @@ export interface ActiveTurnOutputCallbacks {
    * `web` when it has none. It decides where a proactive progress goes.
    */
   source?: 'web' | 'im';
+  /**
+   * The IM route a quiet automation run holds back (its `source` is `web`),
+   * and whether the run has been escalated, which opens it for media.
+   */
+  heldImRoute?: { routeJid: string; isOpen: () => boolean };
 }
 
 interface ActiveTurnOutputBinding {
@@ -324,6 +334,8 @@ export interface RecordDeliveredUtteranceInput {
   inputTurnId: string;
   role?: TurnMessageDeliveryRole;
   text?: string;
+  /** The actual route at send time. Explicit null means a Web-only send. */
+  routeJid?: string | null;
 }
 
 export interface RecordAttemptedFinalInput {
@@ -382,6 +394,16 @@ export class ActiveTurnOutputRegistry {
     return this.bindings.get(this.key(scopeKey, inputTurnId))?.callbacks.source;
   }
 
+  /** The IM route the bound input's quiet run holds back, if it has one. */
+  heldImRouteOf(
+    scopeKey: string,
+    inputTurnId: string,
+  ): { routeJid: string; open: boolean } | undefined {
+    const held = this.bindings.get(this.key(scopeKey, inputTurnId))?.callbacks
+      .heldImRoute;
+    return held && { routeJid: held.routeJid, open: held.isOpen() };
+  }
+
   stage(input: StageTurnMessageInput): StageTurnMessageResult {
     const binding = this.bindings.get(
       this.key(input.scopeKey, input.inputTurnId),
@@ -431,7 +453,7 @@ export class ActiveTurnOutputRegistry {
       // Legacy messages and non-text artifacts omit a role. Preserve their
       // historical terminal semantics; explicit progress/separate utterances
       // are never completion signals.
-      binding.callbacks.onUtteranceDelivered?.();
+      binding.callbacks.onUtteranceDelivered?.(input);
     } else {
       binding.callbacks.onNonTerminalDelivered?.();
     }

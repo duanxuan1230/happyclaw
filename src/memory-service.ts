@@ -90,6 +90,9 @@ export class WorkspaceMemoryServiceError extends Error {
   constructor(
     public readonly code:
       | 'not_found'
+      | 'billing_access_denied'
+      | 'preview_in_progress'
+      | 'preview_timeout'
       | 'invalid_request'
       | 'revision_conflict'
       | 'idempotency_conflict'
@@ -202,10 +205,10 @@ function validateMutationContext(input: WorkspaceMemoryMutationRequest): void {
   validateIso(input.provenance?.observedAt, 'provenance.observedAt');
 }
 
-function authorizeWorkspace(
+export function authorizeWorkspace(
   input: WorkspaceMemoryBaseRequest,
   operation: 'read' | 'write',
-): void {
+) {
   const workspace = getWorkspaceRecord(input.workspaceJid);
   const group = getRegisteredGroup(input.workspaceJid);
   if (!workspace || workspace.status !== 'active' || !group) {
@@ -227,6 +230,7 @@ function authorizeWorkspace(
       'Workspace memory not found',
     );
   }
+  return group;
 }
 
 function describeExisting(existing: WorkspaceMemoryItemSummary): string {
@@ -853,5 +857,28 @@ export function getWorkspaceMemorySnapshot(
       })),
       generatedAt,
     },
+  };
+}
+
+/**
+ * Non-sensitive log summary for a memory snapshot. Omits the raw user query
+ * and tokenized bigrams so private message text does not land in host info
+ * logs or bloat pretty-printed output.
+ */
+export function summarizeMemorySnapshotForLog(
+  snapshot: ReturnType<typeof getWorkspaceMemorySnapshot>,
+): {
+  storeRevision: number;
+  itemCount: number;
+  termCount: number;
+  queryLength: number;
+  itemRevisions: Array<{ id: string; revision: number }>;
+} {
+  return {
+    storeRevision: snapshot.storeRevision,
+    itemCount: snapshot.items.length,
+    termCount: snapshot.retrievalTrace.terms.length,
+    queryLength: snapshot.retrievalTrace.query?.length ?? 0,
+    itemRevisions: snapshot.retrievalTrace.itemRevisions,
   };
 }

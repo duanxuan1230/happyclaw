@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { CronExpressionParser } from 'cron-parser';
 
 import { parseContainerMemoryLimit } from './container-memory-limit.js';
+import { resolveDataDir } from './data-dir.mjs';
 
 export const ASSISTANT_NAME = process.env.ASSISTANT_NAME || 'HappyClaw';
 export const POLL_INTERVAL = 2000;
@@ -15,15 +16,25 @@ export const SCHEDULER_POLL_INTERVAL = 60000;
 export const CONVERSATION_AGENT_ARCHIVE_DAYS = 30;
 
 // Absolute paths needed for container mounts
-const PROJECT_ROOT = process.cwd();
+export const PROJECT_ROOT = process.cwd();
 
-// Mount security: allowlist in project config/ directory
-export const MOUNT_ALLOWLIST_PATH = path.resolve(
-  PROJECT_ROOT,
-  'config',
-  'mount-allowlist.json',
-);
-export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
+// Mount security: allowlist in project config/ directory, or wherever the
+// deployment keeps it outside the checkout. Absolute only: what a relative
+// path is relative to is a guess, and a wrong guess applies another policy.
+const mountAllowlistOverride = process.env.MOUNT_ALLOWLIST_PATH?.trim() || null;
+const mountAllowlistOverrideUsable =
+  mountAllowlistOverride !== null && path.isAbsolute(mountAllowlistOverride);
+export const MOUNT_ALLOWLIST_PATH = mountAllowlistOverrideUsable
+  ? path.resolve(mountAllowlistOverride)
+  : path.resolve(PROJECT_ROOT, 'config', 'mount-allowlist.json');
+if (mountAllowlistOverride !== null && !mountAllowlistOverrideUsable) {
+  // Reported on stderr like TZ: config.ts is imported before the logger exists.
+  console.warn(
+    `[happyclaw] MOUNT_ALLOWLIST_PATH="${mountAllowlistOverride}" is not an ` +
+      `absolute path and is ignored; using ${MOUNT_ALLOWLIST_PATH}.`,
+  );
+}
+export const DATA_DIR = resolveDataDir(PROJECT_ROOT);
 export const STORE_DIR = path.join(DATA_DIR, 'db');
 export const GROUPS_DIR = path.join(DATA_DIR, 'groups');
 export const MAIN_GROUP_FOLDER = 'main';

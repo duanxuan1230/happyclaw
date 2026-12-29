@@ -2478,7 +2478,12 @@ configRoutes.post(
       resolved.connection.kind === 'third_party' &&
       !draftChangesConnection(draft, resolved.stored)
     ) {
-      noteConnectionModelList(resolved.stored, result.gateway);
+      noteConnectionModelList(
+        resolved.stored,
+        result.gateway,
+        Date.now(),
+        result.models.length > 0,
+      );
     }
     logger.info(
       {
@@ -2714,10 +2719,11 @@ configRoutes.get(
   },
 );
 
-// ─── POST /claude/providers/:id/catalog/sync — 检测网关、同步 magpie 模型目录 ─────
-// 打开连接详情时调用：未检测过的第三方连接检测一次是否 magpie；magpie 连接
-// 刷新模型元数据、标记上游已不提供的模型、记录新模型。只改模型元数据，不停
-// Runner，不清会话。刚同步过（60 秒内）直接返回上次的结果。
+// ─── POST /claude/providers/:id/catalog/sync — 同步第三方连接模型目录 ─────
+// 打开连接详情时调用：第三方连接读取上游模型列表，识别 magpie 网关并刷新
+// 模型元数据、标记上游已不提供的模型、记录或自动加入新模型。只改模型元数据，
+// 不停 Runner，不清会话。刚同步过（60 秒内）或非 magpie 端点处于不支持退避期
+// 时直接返回，不请求上游。
 configRoutes.post(
   '/claude/providers/:id/catalog/sync',
   authMiddleware,
@@ -3989,6 +3995,8 @@ function toSystemSettingsResponse(
     loginLockoutMinutes: settings.loginLockoutMinutes,
     fallbackModel: settings.fallbackModel,
     allowMemberGuests: settings.allowMemberGuests,
+    turnTraceRetentionDays: settings.turnTraceRetentionDays,
+    endedSessionRetentionDays: settings.endedSessionRetentionDays,
   };
 }
 
@@ -5548,8 +5556,13 @@ configRoutes.put('/user-im/qq/paired-chats/:jid', authMiddleware, async (c) => {
     return c.json({ error: 'Name too long (max 256 chars)' }, 400);
   }
 
-  group.name = name;
-  setRegisteredGroup(jid, group);
+  // Reading the body yielded: rename the row as it is now.
+  const fresh = getRegisteredGroup(jid);
+  if (!fresh) return c.json({ error: 'Chat not found' }, 404);
+  if (fresh.created_by !== user.id) {
+    return c.json({ error: 'Not authorized to rename this chat' }, 403);
+  }
+  applyRegisteredGroupUpdate(jid, { ...fresh, name });
   updateChatName(jid, name);
   logger.info({ jid, name, userId: user.id }, 'QQ chat renamed');
   return c.json({ success: true });

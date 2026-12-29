@@ -6,7 +6,8 @@
 ## 约定
 
 - API 默认前缀为 `/api`，WebSocket 为 `/ws`。
-- 除明确标记 Public 的接口外，均需要有效的 HappyClaw Cookie Session。
+- 除明确标记 Public 的接口外，均需要有效的 HappyClaw 会话：Cookie，或原生客户端的
+  `Authorization: Bearer`（见「认证」末尾）。
 - 资源接口还会执行 owner、角色、Permission、Host 执行权限等检查，见
   [ACL 权限矩阵](ACL-MATRIX.md)。
 - 其他用户的资源通常以 `404` 返回，避免泄漏资源是否存在。
@@ -20,6 +21,7 @@
 | `/api/groups`                      | `src/routes/groups.ts`           | 工作区兼容模型、消息和环境    |
 | `/api/groups`                      | `src/routes/files.ts`            | 工作区文件                    |
 | `/api/groups`                      | `src/routes/agents.ts`           | Runtime Session 与渠道绑定    |
+| `/api/inbox`                       | `src/routes/inbox.ts`            | 跨工作区的待处理事项          |
 | `/api/groups`                      | `src/routes/turn-traces.ts`      | 回合的思考摘要与执行轨迹      |
 | `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
 | `/api/groups`                      | `src/routes/git-review.ts`       | 代码改动与会话 worktree       |
@@ -130,6 +132,29 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 都不删除通行密钥，撤销用 `DELETE /api/admin/users/:id/passkeys`；删除用户时一并删除。访客没有
 通行密钥：管理接口返回 403，访客的凭据不能登录。
 
+扫码配对（`src/auth-pair-codes.ts`）让原生客户端不输密码登录：网页端生成二维码，客户端兑换成自己的
+会话。
+
+- `POST /api/auth/pair-codes`：`{ password, code?, base_path? }`，与添加通行密钥一样先核对当前密码，
+  开了二次验证还要验证码（可以是恢复码），失败计入登录限流（错误码见上文）。返回
+  `{ code, pair_url, qr_data_url, expires_at, ttl_seconds }`，`pair_url` 为
+  `happyclaw://pair?server=<地址>&code=<配对码>`；写审计 `pair_code_issued`。访客返回 403
+- `POST /api/auth/pair-codes/redeem`（Public）：`{ code, device_name? }`，返回
+  `{ success, session_token, user }`，不设置 Cookie；写审计 `login_success`
+  （`details.method` 为 `qr_pair_code`）
+
+配对码 192 位随机，120 秒过期，只能用一次，每个用户同时只有一个（新的顶掉旧的），内存里只存摘要。
+它绑定生成时的密码、二次验证设置和生成它的会话：之后改了密码（本人、管理员或 `reset:admin`）、开启、
+关闭或重置二次验证、退出登录（任一设备）、生成它的会话被撤销、账号停用（即使再启用）或删除，都立即
+作废。兑换失败不分原因，一律返回 400 `PAIR_CODE_INVALID`，原因只写进审计；浏览器发出的兑换请求
+（判断同下文的 `session_token`）也这样拒绝，且不消耗配对码。兑换不限次数：192 位随机码猜不中，而限流
+会让别人的坏请求挡住有效的码；只限制审计，不存在的码每小时最多记 20 条（全站合计）。二维码显示在页面
+上，能在页面里执行脚本的人（XSS）在有效期内也能读到它。
+
+二维码里的地址取请求的 `Origin` 头，只在它与 `Host` 同源、是 localhost（`CORS_ALLOW_LOCALHOST=false`
+时除外）或列在 `CORS_ALLOWED_ORIGINS`（`*` 不算）时接受，否则返回 400 `PAIR_ORIGIN_NOT_ALLOWED`；
+`X-Forwarded-Host` 不参与。HTTP 和 IP 地址可以用。站点部署在子路径下时由 `base_path` 补上路径。
+
 `POST /api/auth/login` 的失败次数按三个桶计数，任一超限返回 429（与 `/login/2fa` 及上面的复核
 接口同形：`{ error, code: "TOO_MANY_ATTEMPTS", retry_after_seconds }`，带 `Retry-After` 头）：用户名+IP
 （`maxLoginAttempts`/`loginLockoutMinutes`）、用户名（4 倍/1 小时）、客户端 IP
@@ -144,8 +169,22 @@ unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页
 
 会话 Cookie 在 HTTPS 下名为 `__Host-happyclaw_session`，HTTP 下名为
 `happyclaw_session`；每次下发会话都会同时让另一个名称过期。`POST /api/auth/logout`
-让两个名称都过期，并删除该请求在两个名称下携带、且属于同一用户的全部会话；
-其他设备的会话不受影响。
+让两个名称都过期，并删除该请求在两个名称下及 `Authorization: Bearer` 中携带、且属于
+同一用户的全部会话；其他设备的会话不受影响。以 Bearer 认证的退出不改动 Cookie。
+
+原生客户端（iOS / macOS / Android）在调用 `/api/auth/setup`、`/api/auth/login`、
+`/api/auth/login/2fa` 或 `/api/auth/register` 时携带请求头
+`X-HappyClaw-Client: ios`（也接受 `native`、`macos`、`android`），响应体将附带
+HMAC 签名的 `session_token`（响应带 `Cache-Control: private, no-store`）。浏览器发出的请求
+一律不返回它，会话只在 HttpOnly Cookie 里：带 `Sec-Fetch-Site` 或 `Origin` 就视为浏览器，原生
+客户端不要带这两个头。`/api/auth/passkey/login` 本身要求 `Origin`，所以从不返回 `session_token`。
+
+后续 HTTP 请求和 `/ws` 握手可使用 `Authorization: Bearer <session_token>` 认证；Bearer 方式只
+接受有效签名的 token，不接受未签名的历史 token。请求同时带 Bearer 和 Cookie 时，Bearer 签名有效
+就只用 Bearer（会话已结束时返回 401，不改用 Cookie），否则（包括重复的 `Authorization` 头）用 Cookie；HTTP、`/ws` 和访客 Guard
+用同一个判断。会话过期、吊销、停用账号、强制改密和登录限流与 Cookie 会话相同。以 Bearer 认证的
+改密码（`PUT /api/auth/password`，以及管理员用 `PATCH /api/admin/users/:id` 改自己的密码）在响应体
+返回替换后的 `session_token`，旧 token 随即失效，且不设置 Cookie。
 
 ## 访客账号
 
@@ -281,7 +320,12 @@ PUT 可以携带 `model`、`effort`，请求整体替换该会话的选择：只
 
 由一个会话派生出的会话从它的选择开始：多任务派发的 Worker 复制派出会话当时的选择，
 团队模式的路由会话复制群绑定会话的选择，执行会话复制路由会话的选择。复制的是记录本身
-（含选择者），之后各自独立；启动时照常校验，失效则回到默认。
+（含选择者），之后各自独立；启动时照常校验，失效则回到默认。`work_delegate` 带 `model`、
+`effort` 时 Worker 改用它们：模型只能取派出会话实际生效的连接里的，校验同 PUT，不通过时
+不建工作项。只给 `effort` 时 Worker 用派出会话实际运行的模型（手选的或跟随智能体、
+主智能体得到的）；只给 `model` 且就是当前模型时按不填处理，沿用派出会话的档位；换了模型
+则按智能体显式档位、模型默认的顺序取。会话用工作区自带的 Provider 环境变量时没有可选的
+连接，指定别的模型或档位会被拒绝。`work_delegations` 列出每个 Worker 实际运行的模型和档位。
 
 `context-usage` 以 `agentId` 查询参数区分 Runtime Session，访问检查同
 `model-selection` 的 GET，返回
@@ -363,8 +407,27 @@ Web 客户端每次发送带一个 `clientMessageId`（UUID）；超时或网关
 `hasOriginal` 标记；原图由
 `GET /api/groups/:jid/messages/:messageId/attachments/:index/original`
 按需返回，`:index` 是附件在存储数组中的下标。存储的附件本身不变，Agent 仍然
-接收原分辨率图片。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
+接收原分辨率图片。图片文件已丢失时，该附件没有 `data`，带 `"unavailable": true`，原图
+路由返回 404。两个路由共用同一套工作区访问与 Host 执行权限检查，Runtime
 Session 消息使用 `{workspaceJid}#agent:{sessionId}` 作为 `:jid`。
+
+Agent 用 `send_file` 发的文件是消息上的 `file` 附件，只存引用，不存内容（消息正文为
+`[文件: <name>]`）；`POST /api/messages` 不接受这种附件：
+
+```json
+{
+  "type": "file",
+  "path": "output/report.pdf",
+  "name": "report.pdf",
+  "size": 18423,
+  "agentId": "<会话 id>"
+}
+```
+
+`path` 是相对文件根的路径，`size` 是发送时的字节数；`agentId` 只在文件位于会话的独立
+worktree 时出现。内容用下文的文件读取接口取，`agentId` 作为查询参数带上，取到的是文件
+当前的内容。文件对访客隐藏时，访客收到的附件是 `{ "type": "file", "hidden": true }`，
+正文为 `[文件: 已隐藏]`。
 
 `POST /api/groups` 和 `PATCH /api/groups/:jid` 接受 `interaction_mode`
 （`assistant` 或 `proactive`），两者的响应体都会回显当前值。该字段存放在
@@ -437,7 +500,8 @@ Outbox 发出并写入消息；IM 回合的回复路由已不可用（输入被�
 还没有写入，所以回合结算写入轨迹之后，宿主再广播一条
 `{ "type": "message_trace", "chatJid", "messageChatJid", "messageId", "turnId", "agentId"? }`，
 告诉客户端哪条消息现在带轨迹（即回合最后一条 agent 消息），客户端据此补上
-`has_trace`，无需刷新。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
+`has_trace`，无需刷新。轨迹超过保留天数被清理后，消息不再带 `has_trace`，下面的路由返回
+404；含进展步骤的轨迹只裁剪不删除，消息仍带 `has_trace`，路由在任何级别都只返回进展步骤。`GET /api/groups/:jid/turn-traces/:turnId` 返回：
 
 ```json
 {
@@ -549,12 +613,91 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 `host_path` 是 HappyClaw/Docker 守护进程所在服务器上的绝对目录，不是浏览器
 所在设备的目录；`container_path` 是 `/workspace/extra/` 下的相对路径。来源目录
-必须通过 `config/mount-allowlist.json`，目标不能重复、嵌套、穿越或覆盖运行时
-保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
+必须通过挂载白名单（allowlist，默认 `config/mount-allowlist.json`），目标不能重复、
+嵌套、穿越或覆盖运行时保留目录。普通用户、停用管理员和 host 模式请求都会被拒绝。权限、allowlist、
 真实路径与目录类型会在每次容器启动前重新校验，因此管理员被降权、目录被删除、
 符号链接被替换或策略收紧后，旧配置不会继续生效。管理界面使用
 `GET /api/browse/directories?purpose=mount` 浏览服务器目录；未配置有效 allowlist
 时该入口 fail-closed。
+
+环境变量 `MOUNT_ALLOWLIST_PATH` 把 allowlist 换到别的位置，例如仓库外的
+`/etc/happyclaw/mount-allowlist.json`，本机的授权就不会混进 Git 工作树。改动后重启服务生效。
+
+- 只接受绝对路径。相对路径会在启动时告警并忽略，仍用默认文件：相对哪个目录并不明确，
+  猜错就等于换了一份授权。
+- 指向的文件不存在或无法解析时，宿主机目录一律不能挂，不会退回默认文件。管理员的
+  `custom_cwd` 和 `init_source_path` 则相反：没有可用的 allowlist 就不限制根目录。
+- 文件不能放在任何成员可写的授权根里，否则成员可以给自己授权。
+- `make backup` 只备份 `data/`，不含默认位置的 `config/mount-allowlist.json`，也不含
+  `data/` 以外的自定义位置，需要单独备份；放在 `data/config/` 下则会一起备份。
+
+普通成员的工作区默认不能挂宿主机目录。allowlist 的根目录列出成员的用户 ID
+（`allowedUserIds`）后，该成员拥有的容器工作区可以挂这个根：
+
+```json
+{
+  "allowedRoots": [
+    {
+      "path": "/srv/nas/members/alice",
+      "allowReadWrite": true,
+      "allowedUserIds": ["<alice 的用户 ID>"]
+    }
+  ],
+  "blockedPatterns": [],
+  "nonMainReadOnly": false
+}
+```
+
+成员工作区比管理员工作区多这些限制，任何一项不满足，整次启动失败：
+
+- 只能挂根本身，不能挂根下的子目录。成员能在一个容器里把子目录换成符号链接，另一个容器
+  启动时 Docker 就会挂到链接指向的任意目录；要分开授权就给每个目录单独写一个根。
+- 根必须按真实路径填写：`path` 自身或上级是符号链接时，成员挂不上（管理员不受影响）。
+- 根的上级目录对成员不可写，这一条由管理员保证：成员经 SMB、SSH 等途径能改上级目录时，
+  可以在校验之后把根换掉。服务只能检查 allowlist 里的部分：根的上级是另一个可读写、且
+  列了成员的根时拒绝。
+- 挂载路径下还有别的根时，每个都要列出该成员；读写挂载还要求它们都是
+  `allowReadWrite: true`。同一目录写了多个条目时同样按最严的算。
+- `nonMainReadOnly: true` 时只能只读挂载，成员的 Home 也一样：只有所有者是管理员的
+  Home 才算主工作区。
+- 不能用存储源。
+- `container_path` 只能是单级目录名（`nas`，不能是 `a/nas`）。`/workspace/extra` 对成员可写，
+  Docker 会跟随那里的符号链接：成员把 `nas` 换成指向 `/app` 的链接，下次启动文件就会盖在
+  镜像自己的文件上。每次启动前该位置已是符号链接时拒绝启动，管理员换一个 `container_path`
+  或在服务器的 `data/extra/<folder>/` 下删掉链接后恢复。
+
+成员工作区的挂载由管理员设置，成员自己不能设置。管理员用
+`PATCH /api/groups/:jid` 整体替换某个容器工作区的额外挂载，自己的和别人的工作区都可以，
+空数组表示清空：
+
+```bash
+curl -X PATCH "$BASE/api/groups/web%3A<工作区 id>" \
+  -H 'Content-Type: application/json' -b "$ADMIN_COOKIE" \
+  -d '{"additional_mounts":[{"host_path":"/srv/nas/members/alice","container_path":"nas","readonly":false}]}'
+```
+
+- 字段格式与创建时相同，并且必须是请求里唯一的字段。工作区 JID 是成员自己
+  `GET /api/groups` 返回的键，用户 ID 见 `GET /api/admin/users`。
+- 按工作区所有者的规则校验，不按发请求的管理员。写入前后各停一次该工作区的全部 Runner，
+  排队的消息保留，会话上下文不变。
+- 成员提交这个字段返回 403（`HOST_MOUNT_ADMIN_REQUIRED`），别人的工作区返回 404；host
+  模式或非 `web:` 工作区返回 400（`HOST_MOUNT_CONTAINER_ONLY`）；校验不通过返回 400
+  （`INVALID_ADDITIONAL_MOUNTS`）或 409（`HOST_MOUNT_TARGET_CONFLICT`）；Runner 停不下来
+  返回 503，`persisted` 表示是否已写入，可以重试同一请求。
+
+授权在每次容器启动时按当前的 allowlist 和所有者重新校验，之后的启动按新身份判定：
+
+- 停用或删除成员立即生效：先写入并注销会话，再停掉其全部运行中的容器。停不下来返回 503，
+  `persisted: true`，账号已经停用或删除，这些工作区在容器停下之前不会再启动；重试同一请求会
+  再停一次。重新启用账号时如果还有没停下的容器，先停下它们再启用。停用时正在执行、
+  还没回答的输入作废；仍在排队的消息，以及容器名额已满时交回队列的输入不作废，停用期间不执行，
+  重新启用后在该会话下次空闲时执行。
+- 有效的管理员被降级、停用或删除时顺序相反：先停容器再写入，停不下来时账号可能没有改动，
+  看 `persisted`；已写入但没停干净时，重试同一请求或重新启用账号都会再停一次。
+- 只改 allowlist 不会停掉运行中的容器，要立即收回，就再用上面的接口清空该工作区的挂载。
+- 从 allowlist 删掉一个父根、改为授权它下面的子目录之前，先清空仍挂着父根的工作区，并确认
+  接口返回 200（容器已停）。还挂着父根的容器能把子目录换成符号链接，而删掉父根后服务已经
+  看不出子目录在它的可写范围内。
 
 位于宿主机 NFS 挂载之下的目录默认仍按普通绑定挂进容器。allowlist 的根目录设置
 `nfsDirectMount: true` 后，该根下位于 NFS 上的目录改由 Docker 直接挂同一个导出
@@ -658,7 +801,7 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
   `/api/config/storage-sources`），新建 Container 工作区时在挂载编辑器里选择。Web 添加的
   存储源存在 `data/config/storage-sources.json`，密码在 `data/config/secrets/`，都在
   `data/` 下，不进 Git 工作树、随 `make backup` 备份；服务从不改写
-  `config/mount-allowlist.json`。运行时把两份列表合并：allowlist 文件里的来源排在前面，
+  allowlist 文件。运行时把两份列表合并：allowlist 文件里的来源排在前面，
   同一个 `id` 以 allowlist 文件为准，Web 那份被忽略并记一条告警；下次经 Web 保存或
   删除任意存储源时，这份旧条目从 `storage-sources.json` 删除，连同它在
   `data/config/secrets/` 下的密码文件（allowlist 文件里的来源正用着这个文件时保留）。
@@ -689,7 +832,8 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 
 读取接口（列表、`download`、`preview`、`office-preview`、`content`）对 owner 和持有有效
 授权的访客开放，访客看不到隐藏路径（返回 404），见 `docs/ACL-MATRIX.md`；写入接口只对
-owner 开放。`:path` 是工作区相对路径的 base64url。`preview` 带 `ETag` 与
+owner 开放。`:path` 是工作区相对路径的 base64url。`content` 只读文本类扩展名（其他 400），
+超过 10 MB 返回 413 `FILE_TOO_LARGE`。`preview` 带 `ETag` 与
 `Last-Modified`，`Cache-Control: private, no-cache`，`If-None-Match` 命中时回 304。
 
 `office-preview` 把 doc/docx/xls/xlsx/ppt/pptx/odt/ods/odp 转成 PDF 返回
@@ -802,6 +946,8 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 
 - `GET|POST /api/groups/:jid/agents`
 - `PATCH|DELETE /api/groups/:jid/agents/:agentId`
+- `GET /api/groups/:jid/agents/:agentId/background-tasks` 返回 `{tasks}`，仅限 Web 工作区主人，Host 另需 admin。访客返回 403，其余无权或会话不匹配返回 404。每会话在内存中保留最近 30 项，运行中的优先，按任务的 `id` 查询输出。`background_tasks_updated` 只发给主人；进度合并推送。任务从 SDK 后台列表消失时暂记 `stopped`（可能只是暂停），不会据此结算回合或写入完成断点。重启服务、删除会话或清空上下文后不再保留。
+- `GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 权限同上。子代理返回活动轨迹和最终结果。Host 优先读取同一 SDK 会话的 Bash 任务文件末尾 64 KiB；Bash 和 Monitor 可经会话 IPC 调用 `get_task_output` 获取末尾 8 KiB。Container 不读宿主文件。`text` 是纯文本，二进制内容返回空文本及 `binary`。等待中、文件缺失或不支持时返回 200 和 `waiting`、`missing` 或 `unavailable`，IPC 失败附 `unavailableReason`（例如 `not_found`、`unsupported`）。任务不存在或无可用输出来源时返回 404。主动模式不返回原始输出，`hidden` 下列表为空、输出返回 404。
 - `PUT /api/groups/:jid/agents/:agentId/im-binding`
 - `DELETE /api/groups/:jid/agents/:agentId/im-binding/:imJid`
 
@@ -816,11 +962,12 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 `null`），按「置顶的在前，再按最近活跃」排序（`shared/session-order.ts`）。
 
 - `GET /api/groups/:jid/sessions` 与 `GET /api/groups/:jid/agents` 接受可选的分页参数
-  `limit` 与 `offset`。两个都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
+  `limit`、`offset` 与 `cursor`。都不传时与旧调用一样返回全部会话（Web 客户端就这样调用）；
   只传 `offset` 时返回从它开始的全部剩余项。`limit` 取 1–200 的整数，超出范围按边界
   夹紧，不是整数时按 `50`；`offset` 是非负整数，负数或不是整数时按 `0`。响应在原有的
   `sessions` / `agents` 数组之外多出 `total`（总条数）、`offset`、`limit`（没传时为
-  `null`）与 `hasMore`（`offset + 本页条数 < total`）。`/agents` 的分页包含排在会话之后的
+  `null`）与 `hasMore`（`offset + 本页条数 < total`）；带 `limit` 或 `cursor` 时再多一个
+  `nextCursor`（最后一页为 `null`）。`/agents` 的分页包含排在会话之后的
   `/sw` 任务行。服务端先排序再切片，最新消息摘要、绑定渠道与 worktree 状态只为当前页
   查询，自动化名称只在当前页有自动化会话时才查。
 - 分页按偏移量切片，而排序随活跃时间变化，两次翻页之间列表变了就可能错位：有会话变得
@@ -828,6 +975,15 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   移到前面的会话落在已经取过的页里，不会再出现；有会话被删除或取消置顶时，后面的行上移，
   下一页会跳过一行。客户端应按 `id` 去重合并，收到会话变化（例如 WebSocket 的
   `new_message`、`agent_status`）后从第一页重新翻；需要一次拿到完整列表时不传分页参数。
+- `cursor` 传上一页的 `nextCursor`，优先于 `offset`：它记的是上一页最后一行在排序里的位置，
+  本页从排在它后面的第一行开始，因此前面的行增减、移动，或那一行自己被删除，都不会让剩下的
+  行重复或被跳过（响应里的 `offset` 是本页实际的起点）。还没取到的会话若在翻页期间变得活跃，
+  会移到前面已经取过的部分，仍要靠会话变化事件补上。`cursor` 是不透明字符串，不是服务端
+  发出的返回 400 `{ "error": "Invalid cursor" }`。
+- `view=list` 省略每行的 `prompt` 与 `result_summary`，其余字段不变。
+- 两个会话列表中，`source_kind='work_item'` 的会话按当前页批量补充 `work_item_origin`：
+  `team` 表示团队工作项，`delegated` 表示派出的后台任务，已结束的也保留来源。只有能查看该工作项的
+  工作区主人能看到这个字段，访客只看到会话的 `source_kind`。
 
 - `PATCH /api/groups/:jid/sessions/:sessionId` 接受 `{ "pinned": true | false }`，返回
   `{ "success": true, "pinned_at": … }`；置顶按用户记录，访客不能置顶。
@@ -839,6 +995,13 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   绑定随会话删除，该话题下一条消息新建会话；绑定该会话的自动化暂停。有 worktree 时另走
   worktree 的 409 确认。
 - `GET /api/groups/:jid/agents` 的 spawn 行带 `spawned_from_jid`（发起它的会话地址）。
+
+首屏打包：`GET /api/groups?include_sessions=1` 在原有响应之外多返回
+`sessions_by_group[jid]`（按上面的共享排序，每行 `id`、`name`、`status`、`kind`、`created_at`、
+`last_active_at`、`pinned_at`、`source_kind`、`latest_message`）。再带 `sessions_limit=<n>`
+（取值规则同 `limit`）时每个工作区只带前 n 个会话，并返回
+`sessions_page_by_group[jid] = { total, limit, hasMore, nextCursor }`，后续页把 `nextCursor` 交给
+`GET /api/groups/:jid/sessions?cursor=`。不带 `include_sessions` 时响应不变。
 
 约束：
 
@@ -901,6 +1064,47 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
   仅指定 `target_main_jid` 表示话题群的 Workspace 绑定（只接受原生话题群）。
 - 请求必须携带或解析出正确的 `channel_account_id`，不能跨机器人账号绑定。
 
+## 跨工作区收件箱
+
+- `GET /api/inbox/pending-questions`：当前用户能看到的全部会话里还没回答的
+  AskUserQuestion，按提问时间从新到旧：
+
+```json
+{
+  "questions": [
+    {
+      "chatJid": "web:ws#agent:s1",
+      "workspaceJid": "web:ws",
+      "sessionId": "s1",
+      "turnId": "turn-1",
+      "toolUseId": "toolu_…",
+      "questions": [
+        {
+          "question": "选哪个？",
+          "multiSelect": false,
+          "options": [{ "label": "A", "description": "说明或 null" }]
+        }
+      ],
+      "askedAt": "2026-12-12T08:00:00.000Z"
+    }
+  ]
+}
+```
+
+AskUserQuestion 没有单独的作答通道，人发来的下一条消息就是回答，所以每个会话最多列一个问题：最近
+一个提问的回合里最后一次提问，且满足下面全部条件。
+
+- 提问之后没有人发过消息。还在队列里等待的消息也算已回答；被撤回或从队列里取消的不算，问题
+  重新列出。宿主写进会话的输入不是回答：派出任务的回报（`work_item_input`）、自动化的提示词
+  （`automation_prompt`）和 `/sw` 的回显（`user_command`）。
+- 提问之后会话没有重置过（`/clear`、`/fresh`、自动重置）。
+- 提问的那一轮没有在答复完成前被停止。
+- 工作区当前允许在过程里看到提问（与 `turn-traces` 相同）：主动模式的工作区不发送提问的内容，
+  不列出。
+
+问题在提问的那一轮结束、回复入库之后才会列出；每个会话只往回找最近 20 个 Agent 回合、200 条消息。`toolUseId` 缺失时为
+`null`，`askedAt` 是提问的时间。访客只看到已授权的工作区，Host 工作区的规则同 `turn-traces`。
+
 ## Agent Profiles
 
 - `GET|POST /api/agent-profiles`
@@ -940,7 +1144,13 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 唯一性在数据库层的创建与改名里检查，Agent Builder 准备和发布草稿同样受约束。
 
 `runtime_policy.mcp.ids` 的引用可带 `system:`/`user:` 前缀，前缀不计入 id 的 128 字符
-上限。
+上限。`mcp.optional_ids`（可选）标出 `ids` 里可以缺少的服务器，不在 `ids` 里的标记会被
+丢弃，没有标记时响应不带这个字段。`custom` 模式下，必选服务器被停用或删除时运行以
+`agent_profile_unavailable` 失败；可选的会被跳过并记告警（也写进 `effective-capabilities` 的
+`run_context.warnings`），保存和导入时不算无效引用。停用或删除服务器时，只要还有智能体把它
+作为必选引用就返回 409，全部是可选引用时允许。这里只看是否配置并启用，不探测能否连上。
+PATCH 省略 `optional_ids` 时保留仍在 `ids` 里的标记，传 `[]` 清除；只改标记会停相关 Runner，
+但保留 SDK 会话。
 
 每个 profile 的 `runtime_policy.skills.host` 都是显式值（schema v84 起），宿主机
 Skills 不再随有效上下文来源隐式继承。
@@ -995,7 +1205,8 @@ Skills/MCP 时返回 409 `AGENT_IMPORT_MISSING_REFERENCES` 与 `missing`，带
 admin 导入时去掉宿主机上下文与宿主机 Skills；admin 导入会授予它们的文件时返回 409
 `AGENT_IMPORT_HOST_GRANTS` 与 `grants`，确认后带 `confirm_host_grants: true` 重发。
 成功返回 201
-`{profile, stripped, dropped}`。
+`{profile, stripped, dropped, skipped_optional_mcp}`；`skipped_optional_mcp` 是保留在智能体里、
+但本账号没有或已停用的可选 MCP，以后添加或启用同名 MCP 就会用上。
 
 `GET /api/agent-profiles` 的每个 profile 带 `model_config_id` 与 `model`（该配置内
 的模型，`null` 表示配置的默认模型）；`model_configs[]` 的每项带 `models[]`（`id`、
@@ -1142,8 +1353,8 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   凭据、`ANTHROPIC_CUSTOM_HEADERS` 或轻量后台模型变更后清空）、`gateway`
   （`'magpie' | null`，见下）、`toolSearch`（`'on' | 'off' | 'default'`）、
   `toolSearchEnabled`（启动是否开启 Claude Code 的工具搜索：`default` 对 magpie 为开，
-  其余为关）和 `catalog`（只对 magpie 连接非空：
-  `{ autoAdd, syncedAt, error, newModels }`）。
+  其余为关）和 `catalog`（对 magpie 连接以及已成功同步或有待选新模型的
+  第三方连接非空：`{ autoAdd, syncedAt, error, newModels }`）。
   创建请求可带 `models`（条目同上，`upstreamMissingSince` 除外）、`roles`（指向不在列表里的模型时丢弃）、`presetId`（未知预设
   400）、`gateway: 'magpie'`（创建前的模型发现识别出 magpie 时由 Web 带上）、
   `toolSearch` 和 `catalogAutoAdd`，`models` 不含 `anthropicModel` 时把它加在最前，超过 100 个模型返回 400；模型名
@@ -1241,19 +1452,20 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   `catalog`；失败仍为 200
   `{ ok: false, code, status, message }`：列表地址 404 为 `ENDPOINT_NOT_FOUND`，
   返回内容不是模型列表为 `UNKNOWN`
-- `POST /api/config/claude/providers/:id/catalog/sync`，打开连接详情时调用。未检测过的
-  第三方连接读一次模型列表，带 `magpie_label` 就标记为 magpie；magpie 连接同步目录：
+- `POST /api/config/claude/providers/:id/catalog/sync`，打开连接详情时调用。所有带
+  凭据的第三方连接都会同步上游模型目录（列表带 `magpie_label` 同时标记为 magpie）：
   已有模型的显示名、最大输出、供应商总是更新，上下文长度和档位只在当前值为空或等于上次
-  同步写入的值时更新（从未同步过、档位是添加向导为未知模型填满的全部五档时也更新）；上游不再
-  提供的模型记下时间、不删除，重新出现时清除；第一次同步之后
-  上游新出现的模型在 `catalogAutoAdd` 开启时加入列表（受 100 个上限约束，放不下的留在
-  `newModels`），否则记入 `newModels` 等管理员挑选。只改模型元数据，不停 Runner、不清会话。
+  同步写入的值时更新（从未同步过、档位是添加向导为未知模型填满的全部五档时也更新，保留
+  管理员配置的 `defaultEffort`）；上游不再提供的模型记下时间、不删除，重新出现时清除；
+  第一次同步之后上游新出现的模型补齐内置能力表建议的上下文长度与后缀档位，在
+  `catalogAutoAdd` 开启时加入列表（受 100 个上限约束，放不下的留在 `newModels`），否则
+  记入 `newModels` 等管理员挑选。只改模型元数据，不停 Runner、不清会话。
   响应 `{ provider, result }`，`result` 为
-  `{ ok: true, gateway, added, newModels, missing, skipped? }`（`skipped: 'recent'` 表示 60 秒内刚同步过，`'checked'` 表示已
-  检测过且不是 magpie，均未请求上游）或 `{ ok: false, code, message }`；官方与 ChatGPT
+  `{ ok: true, gateway, added, newModels, missing, skipped? }`（`skipped: 'recent'` 表示 60 秒内刚同步过，`'unsupported'` 表示非 magpie 端点不支持模型列表且仍在退避期，均未请求上游）或 `{ ok: false, code, message }`；官方与 ChatGPT
   订阅连接返回 400 `{ code: 'CATALOG_UNSUPPORTED' }`。需要请求上游时与测试共用每分钟限额。
-  宿主另有定时同步：启动 2 分钟后开始，每 15 分钟检查一次，magpie 连接每 6 小时同步，
-  其余第三方连接只检测一次；失败按 15 分钟起翻倍、最长 24 小时退避
+  宿主另有定时同步：启动 2 分钟后开始，每 15 分钟检查一次，所有第三方连接每 6 小时同步；
+  瞬时失败按 15 分钟起翻倍、最长 24 小时退避，非 magpie 端点 404/405/501/非列表/空列表
+  按 6 小时起翻倍、最长 7 天退避
 - `GET /api/config/claude/providers/:id/impact`，返回
   `{ activeRunners, stoppedRunners }`：正在使用该连接的 Runner 数，以及修改其
   协议字段（端点、密钥、认证方式、默认模型、环境变量）时实际会停掉的 Runner 数
@@ -1324,7 +1536,9 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 
 系统：
 
-- `GET|PUT /api/config/system`
+- `GET|PUT /api/config/system`；`turnTraceRetentionDays`（默认 90）和
+  `endedSessionRetentionDays`（默认 30）是 0–3650 的整数天数，0 表示永久保留：前者到期删除回合的
+  思考摘要与执行轨迹（Agent 发过的进展保留），后者到期删除已归档自动化会话和已结束工作项会话的运行目录，消息与记录都保留
 - `GET|PUT /api/config/host-integration`，仅 admin；包含
   `adminHostOnlyMode`。从 `false` 切到 `true` 时会停稳管理员工作区运行器，并把
   active admin 拥有的工作区持久迁移为 Host；普通成员数据不变
@@ -1343,7 +1557,8 @@ minimalClientVersion?, availableInPlans?, serviceTiers }`（字段取自官方
 - `GET /api/config/storage-sources`、`POST|PUT|DELETE /api/config/storage-sources/:id`，
   仅 admin；列出合并后的全部存储源，写入只针对 `data/config/storage-sources.json`
   （POST 新建、PUT 替换），写入前用运行时同一个解析器校验合并后的整份列表，不通过时
-  文件不变。`config/mount-allowlist.json` 声明的来源 `origin` 为 `allowlist`，对它的
+  文件不变。allowlist 文件（默认 `config/mount-allowlist.json`，可用
+  `MOUNT_ALLOWLIST_PATH` 换位置）声明的来源 `origin` 为 `allowlist`，对它的
   POST/PUT/DELETE 返回 409（`code: STORAGE_SOURCE_READ_ONLY`），只能在服务器上改该文件；
   Web 添加的为 `web`。allowlist 文件无法解析时列表为空并带 `allowlistError`，写入返回
   409；`storage-sources.json` 无法解析时带 `managedError`。返回值还带 `hasPassword`、
@@ -1405,6 +1620,13 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 选择。选择者已停用或不存在时按没有任何权限校验。Agent 的 `automation_*` 工具不能设置或
 修改它。
 
+`noticeFullText` 默认 `false`，发到聊天的完成通知最多带结果的前 300 字。创建运行和结算时都已
+开启才发全文。主动模式下，启用全文的非静默运行成功后，`resultText` 优先保存已确认送达的
+`send_message(final)` 正文。送达后、结算前重启仍能恢复，临时回执不对外返回。完成通知只带结果文本，
+不附带本地图片。通知正文最多 12000 字，微信连同标题和提示限一条（2000 字），超出会提示回会话
+查看，运行记录里的结果不受通知长度限制。安静运行和已直接收到回复的聊天不发完成通知，改绑群聊
+的详情保护不变。创建和 PATCH 可设置此项，PATCH 不带时不变。Agent 的 `automation_*` 工具不能修改它。
+
 旧的 `/api/tasks*` 全部返回 410，提示改用 `/api/automations`。
 
 ## 团队模式与多任务模式
@@ -1432,8 +1654,19 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 为 `null`。对派发型工作项调用 `POST /api/work-items/:id/stop` 时，工作项结束为
 `stopped`，Worker 停下，派出它的会话收到一条 `state="stopped"` 的 `work_report` 输入；
 `/approve` 不适用，派发型工作项一开始就可修改，调用返回 409。派出会话的 `/break` 或
-Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果（或运行彻底
-失败、计费被拒）时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报。
+Web 停止不会取消队列里尚未处理的派发回报；Worker 一轮结束却没有交回结果时，宿主提醒它
+一次（时间线里的 `reminder` 事件，`text` 是它那一轮最后的文字），再次没有交回，或运行彻底
+失败、计费被拒时，工作项结束为 `failed`，派出会话收到 `state="failed"` 的回报，正文附
+Worker 最后的文字（含提醒之前那一轮的）。`work_followup` 默认排在 Worker 当前这一轮之后，
+`steer: true` 中断那一轮（Worker 还没开始作答时，等它开始后再中断），返回
+`{ delivery }`：`steered`、`started`、`queued`，或在等用量上限重置时为 `waiting`。
+
+`work_delegate` 默认限制每个派出会话 3 个、每个工作区 5 个活跃任务（分别用
+`DELEGATED_OPEN_PER_SESSION`、`DELEGATED_OPEN_PER_WORKSPACE` 配置），未结束总数分别为
+各自生效上限的两倍（默认 6、10），一条输入累计最多派出 10 个，含已结束的任务。
+`blocked` 等回答时只占未结束总数。通过 `work_followup` 或在 Web 直接回答 Worker 时，
+活跃名额不足则返回 `queued`，回答保留在 Worker 的消息队列，`steer` 也不越过上限。
+名额释放后，按最早一条仍在排队的回答顺序恢复符合两个上限的任务，服务重启后仍有效。
 
 ## Web Push
 
@@ -1522,6 +1755,42 @@ Plugins：
 Workspace Memory 是 Workspace 范围内、跨 Session 复用的结构化知识。客户端必须先从
 `GET /api/workspaces` 的 `workspaces[].jid` 取得 Workspace JID，再把它作为
 `:workspaceJid`；不能使用 `folder` 代替。路径参数需要 URL 编码。
+
+### 手动整理记忆
+
+- `GET /api/memory/workspaces/:workspaceJid/consolidate/recent`
+  返回 `{ storeRevision, recent: [{ undoId, action, label, createdAt }] }`。按应用顺序从新到旧列出
+  当前工作区主人在本记忆库中仍可撤销的最近 12 项操作。`label` 取整理前第一条记忆的标题或正文首个
+  非空行，最长 80 个字符。已撤销、来源已变更、删除记录缺失或原键已被占用的操作不列出。
+  调用不触发模型。打开「整理记忆」先读取列表，仅在首次读取成功且列表为空时自动分析；
+  有记录时点「开始分析」才调用模型。读取失败可重试，重试和切回标签页只同步列表，不自动分析。
+  Web 不在浏览器中持久化回执或短标签；提交响应丢失后重新打开仍能从服务端恢复撤销入口。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/preview`
+  仅工作区所有者可手动调用，无需请求体。按最近更新顺序扫描最多 500 条 `active` 记忆，
+  过滤后用工作区模型连接分析最多 200 条（序列化数组最多 80,000 字符），记录模型用量，不改记忆。
+  宿主调用不传工作区自由填写的环境变量或请求头。容器工作区自定义的模型地址不用于宿主分析。
+  计费检查未通过返回 HTTP 402 `billing_access_denied`。同一进程内同一工作区有预览在途时
+  返回 409 `preview_in_progress`，不再次调用模型。模型超时（180 秒）返回 504 `preview_timeout`。
+  返回 `workspaceJid`、`storeRevision`、`scannedCount`（扫描数）、`analyzedCount`（送模型条数）、
+  `truncated`（因扫描、条数或字符上限未覆盖全部）、`filteredSecretCount`（过滤的敏感记忆和建议合计）、
+  `summary`、`model` 和 `suggestions`（最多 12 条，每条的单独应用请求不超过 48 KiB）。
+  建议包含 `id`、`category`（duplicate/conflict/outdated）、`action`、`reason`、
+  带 `expectedRevision` 的 `sourceItems` 和 `proposedItem`。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/apply`
+  仅所有者提交已确认的 `{ operations: [...] }`（1–50 条，总请求上限 64 KiB）。
+  每条包含 `category`、`action`、`sources: [{ itemId, expectedRevision }]`、
+  `proposedItem`，可附 `id` 和 `reason`。update 更新一条，merge 将至少两条合入第一条，
+  两者提供 `{ kind, title, content }`。forget 遗忘一条，建议值为 null。
+  返回 `storeRevision`、`applied`、`conflicts` 和 `rejected`。逐操作原子校验全部来源，
+  任一版本冲突则跳过整个操作。merge 要求来源的 `validFrom`、`validUntil`、`expiresAt`
+  分别相同，否则以 `incompatible_validity_window` 拒绝。有唯一的 `canonicalKey` 时保留在第一条上，
+  不同键的合并以 `incompatible_canonical_key` 拒绝。每项 `applied` 返回 `undoId`，与客户端建议 `id` 无关。
+- `POST /api/memory/workspaces/:workspaceJid/consolidate/undo`
+  仅接受 `{ undoId }`，按一项已应用的操作撤销，不调用模型。服务端在同一事务里核对操作人和全部来源的
+  版本、状态及删除记录，再从原修订恢复原条目，保留原 ID、有效期和 `canonicalKey`，刷新搜索与召回索引。
+  合并的主条目和被遗忘的所有次条目一并恢复。撤销追加新修订和审计，不回退版本号，返回
+  `{ storeRevision, restoredItemIds }`。操作不存在或不属于当前工作区和主人返回 404；已撤销、
+  条目已变更或键已被占用返回 409，整项不写入。普通 `PATCH` 仍不能恢复已删除条目。
 
 ### 读取与搜索
 
@@ -1741,10 +2010,24 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
   的内容哈希，同一份前端源码重新构建时不变，不含版本号或提交。已打开的页面在
   WS 连接/重连、回到前台和每 30 分钟比较一次，`id` 不同且服务端 `builtAt` 更新
   时提示刷新
-- `GET /api/status`：带 `deploymentMode`；单人宿主机模式下不做任何 Docker 探测，Docker 相关
-  字段为 `null`
-- `GET /api/status/groups`：只返回队列运行状态，供聊天页恢复运行态；可见范围与
-  `/api/status` 相同，不做 Docker 与版本探测
+- `GET /api/status` 返回系统和会话状态。`deploymentMode` 为 `single_user_host`（单人宿主机）或
+  `multi_user`（多人）。前者跳过 Docker 探测，`dockerRequired` 和 `dockerImageExists` 为 `null`。
+  多人模式下没有容器工作区时 `dockerRequired` 为 `false`。
+  - `groups[]` 中 `queryInFlight` 表示正在执行一轮。`active` 表示有运行进程，包括保温中的进程。
+    页面按运行中、排队中、保温中、空闲的顺序展示。运行中的会话也可以有排队任务。
+  - `pendingTasks` 是该会话排队的任务数。`pendingMessages` 是兼容字段，等于 `pendingTasks > 0`。
+    `queueLength` 是调度器等待集合的大小，按可见范围过滤。页面按 `pendingTasks > 0` 的可见行数
+    展示有排队任务的会话数，包括运行中又有后续任务的会话。
+  - `executionMode` 为 `host` 或 `container`，优先取进程实际模式。`activeContainers`、
+    `activeHostProcesses`（仅管理员）和 `activeTotal` 统计进程，包含保温进程。
+    容器并发按 `executionMode='container'` 且 `queryInFlight=true` 的会话数与 `maxConcurrentContainers` 比较。
+  - `workspaceName`、`workspaceFolder`、`sessionId` 和 `sessionName` 仅在有工作区访问权时提供。
+    只有 `kind='conversation'` 且工作区标识和目录匹配的会话才提供跳转。工作区自身、`spawn`、
+    `task` 和失配记录的会话字段与跳转目录为 `null`。空标题返回 `null`。
+    仅在 `workspaceFolder` 和 `sessionId` 都存在时生成聊天链接。无权访问时 `groupFolder` 也为 `null`，
+    `containerName` 和 `displayName` 中的目录段以 `…` 代替。
+- `GET /api/status/groups` 供聊天页恢复运行态，按相同权限返回 `jid`、`active`、`pendingMessages`、
+  `queryInFlight` 和 `queryId`，不查询名称，不做 Docker 与版本探测。
 - `POST /api/status/groups/:folder/switch-provider`
 - `GET /api/status/channel-outbox/uncertain`
 - `POST /api/status/channel-outbox/:id/resolve`
@@ -1771,7 +2054,7 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 
 ## WebSocket
 
-`/ws` 在 Upgrade 时校验 Cookie Session 和 Origin。
+`/ws` 在 Upgrade 时校验 Origin 和会话（Cookie 或 Bearer，规则与 HTTP 相同）。
 
 客户端主要操作：
 
@@ -1800,7 +2083,8 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
   （`{ chatJid, agentId?, resumeAt, waitCount }`）列出正在等待用量重置的会话
 - `usage_limit_wait`，`{ chatJid, agentId?, resumeAt, waitCount? }`：会话开始等待
   用量重置；`resumeAt: null` 表示等待结束
-- `agent_status`
+- `agent_status`，会话状态更新带 `sourceKind`，对应列表中的 `source_kind`。删除通知或记录缺失时
+  省略；字段缺省不覆盖已有来源，显式 `null` 表示没有来源。
 - `terminal_output`
 - `terminal_started`
 - `terminal_stopped`
@@ -1809,3 +2093,57 @@ Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口�
 - `docker_pull_complete`
 
 精确联合类型和字段以 `src/web.ts`、`src/types.ts` 与 `shared/stream-event.ts` 为准。
+
+### 断线恢复
+
+客户端在查询串里带 `resume=1`（或带 `afterSeq`）声明支持续传。没有声明的连接（包括本项目的 Web）
+与没有这项功能时完全一样：帧里没有 `seq`，没有 `ws_resume_ack`，不协商压缩，服务端也不为它
+缓冲任何东西。声明了的连接协商 `permessage-deflate`（1 KiB 以下的帧不压缩，两端都不保留上下文）。
+
+用户的第一个续传连接建立时，服务端给该用户开一条帧流：此后每一条发给该用户的广播都带
+单调递增的 `seq`，断线期间也照常编号和保留；同一用户的多个续传连接拿到同一个 `seq`。只有该
+用户真正会收到的帧才占号，客户端把跳号当作缺口处理。连接建立时直接发送的快照、`pong` 和终端帧
+不属于帧流，没有 `seq`。帧流有自己的 `streamId`；该用户没有续传连接超过约 5 分钟后帧流结束，
+下次连接换一条新流、`seq` 从 1 重新计数，服务重启也是如此。
+
+保留的上限：每个用户最近 4096 帧、5 分钟、4 MiB，全部用户合计 64 MiB（按字符串在内存里可能占用的
+大小计，每个 UTF-16 单元 2 字节），超出时丢掉最旧的帧；单帧超过 128 KiB 的只占号不保留。
+
+首次连接用 `/ws?resume=1`，重连用
+`/ws?resume=1&afterSeq=<最后处理的 seq>&streamId=<上次 ack 的 streamId>`。每个续传连接建立后都会
+收到恰好一条 `ws_resume_ack`，排在补发的帧之后：
+
+```json
+{
+  "type": "ws_resume_ack",
+  "streamId": "0d4c6c2e-6a51-4f0e-9a0b-7f5d8f2b9c11",
+  "afterSeq": 42,
+  "latestSeq": 45,
+  "replayed": 3,
+  "gap": false
+}
+```
+
+- `streamId`：当前帧流的标识，只做相等比较，客户端保存下来供下次连接带上；`seq` 只在它所属的
+  帧流里有意义，广播帧本身不带 `streamId`。
+- `afterSeq`：客户端带来的位置；没带时等于 `latestSeq`。
+- `latestSeq`：当前帧流里发给该用户的最大 `seq`，还没有帧时为 0。
+- `replayed`：在 ack 之前补发的帧数，这些帧与实时帧格式相同。
+- `gap`：为 `true` 时 `afterSeq` 之后有帧没能补上，客户端应经 REST 重新拉取，然后以
+  `latestSeq` 和 `streamId` 作为位置。服务端不会静默缺帧。
+
+`gap` 的判定：
+
+| 情形                                                            | 补发                         | `gap`   |
+| --------------------------------------------------------------- | ---------------------------- | ------- |
+| 没带 `afterSeq`                                                 | 不补发                       | `false` |
+| `streamId` 没带或与当前不同（服务重启、帧流已结束）             | 不补发                       | `true`  |
+| `afterSeq` 大于 `latestSeq`，或不是非负整数                     | 不补发，或补发仍保留的帧     | `true`  |
+| `afterSeq` 之后有帧因数量、时间、大小上限没有保留               | 补发仍保留的帧               | `true`  |
+| `afterSeq` 之后有帧按当前权限不能再给该用户看（见 ACL 矩阵 §7） | 补发其余的帧                 | `true`  |
+| `afterSeq` 之后有帧的内容已撤下（见下）                         | 补发其余的帧                 | `true`  |
+| 其余                                                            | 补发 `afterSeq` 之后的全部帧 | `false` |
+
+内容撤下之后不再补发：删除消息、`/clear`、`/fresh`、删除会话或工作区、重建工作区、撤回或取消输入（包括
+`/break` 取消的排队输入），以及改变工作区的回复模式或过程可见性时，服务端丢掉所有用户缓冲里这个
+工作区的帧。

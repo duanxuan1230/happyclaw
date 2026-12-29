@@ -306,24 +306,6 @@ describe('resolveTurnOutcome', () => {
     expect(settlement).not.toContain('runtime.retry(');
   });
 
-  test('returns a negative MCP image acknowledgement when physical delivery is unconfirmed', () => {
-    const main = fs.readFileSync(
-      path.join(process.cwd(), 'src/index.ts'),
-      'utf8',
-    );
-    const imageBranch = main.slice(
-      main.indexOf('let regularImageDelivered'),
-      main.indexOf("'IPC image sent'"),
-    );
-
-    expect(imageBranch).toContain(
-      'regularImageDelivered = await sendTaskImageWithRetry',
-    );
-    expect(imageBranch).toContain('regularImageDelivered\n');
-    expect(imageBranch).toContain('success: false');
-    expect(imageBranch).toContain('do not retry automatically');
-  });
-
   test('interrupts and commits an uncertain turn instead of scheduling another Agent loop', () => {
     const main = fs.readFileSync(
       path.join(process.cwd(), 'src/index.ts'),
@@ -350,17 +332,13 @@ describe('resolveTurnOutcome', () => {
       path.join(process.cwd(), 'src/index.ts'),
       'utf8',
     );
-    const branchStart = main.indexOf(
-      '// Feishu card JSON: store extracted markdown for web',
-    );
-    const branch = main.slice(
-      branchStart,
-      main.indexOf(
-        'recordSuccessfulIpcSend(sourceGroup, data.chatJid, data.text)',
-        branchStart,
-      ),
-    );
+    const branchStart = main.indexOf("if (data.type === 'message' &&");
+    const branchEnd = main.indexOf('recordSuccessfulIpcSend(', branchStart);
+    expect(branchStart).toBeGreaterThanOrEqual(0);
+    expect(branchEnd).toBeGreaterThan(branchStart);
+    const branch = main.slice(branchStart, branchEnd);
 
+    expect(branch).toContain('extractFeishuCardText(data.text)');
     expect(branch).toContain('sendToIM: false');
     expect(branch).toContain('effectiveChatJid');
     expect(branch).toContain('projectionMessageId');

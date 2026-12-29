@@ -2,7 +2,7 @@
 
 本文档描述当前授权边界。具体中间件和条件分支以代码为准：
 
-- Cookie 与 Permission Middleware：`src/web-context.ts`
+- 会话（Cookie 或 Bearer）与 Permission Middleware：`src/middleware/auth.ts`
 - 资源级工作区判断：`canAccessGroup()`、`canModifyGroup()`、`canDeleteGroup()`
 - IM Owner 命令：`src/im-command-utils.ts`
 - 渠道响应对象：`src/im-audience-policy.ts`
@@ -29,7 +29,7 @@
 核心原则：
 
 - admin 不自动绕过工作区所有权。Home、Web Workspace 和 IM Chat 均按
-  `created_by` 隔离。
+  `created_by` 隔离。唯一的例外是额外挂载，见 4.2.1。
 - Host 是额外边界：有工作区权限不代表可以执行 Host 操作。
 - 非 owner 的用户即使拥有系统级 Permission，也不能读取或修改其他用户工作区中的
   Secret、环境变量和运行能力。
@@ -45,6 +45,7 @@
 | `/api/auth/login/2fa`                | POST | 有效 challenge、限流   |
 | `/api/auth/passkey/login/options`    | POST | 页面来源可用           |
 | `/api/auth/passkey/login`            | POST | 有效 challenge、签名   |
+| `/api/auth/pair-codes/redeem`        | POST | 有效配对码             |
 | `/api/auth/register/status`          | GET  | 无                     |
 | `/api/auth/register`                 | POST | 注册策略、邀请码、限流 |
 | `/api/auth/avatars/:filename`        | GET  | 仅允许受管头像路径     |
@@ -53,7 +54,11 @@
 | `/api/health`                        | GET  | 不返回敏感运行详情     |
 | `/api/build`                         | GET  | 只返回前端构建标识     |
 
-`/ws` 不是 Public。Upgrade 时必须同时通过 Cookie Session 与 Origin 校验。
+`/ws` 不是 Public。Upgrade 时必须同时通过 Origin 校验与会话校验（Cookie 或
+`Authorization: Bearer`）；Bearer 请求同样先查 Origin。
+
+一个请求只代表一个身份：Bearer 签名有效时用它，否则用 Cookie，HTTP、`/ws` 与访客 Guard 共用
+`verifySessionFromHeaders()`。浏览器请求（带 `Sec-Fetch-Site` 或 `Origin`）的响应体不含会话 token。
 
 内嵌 ChatGPT/Codex 网关 `/gateway/chatgpt/v1/messages`（含 `/count_tokens`）不使用
 Cookie Session，也不是 Public：只接受当前存活 Runner 或宿主机一次性查询的临时网关
@@ -69,6 +74,7 @@ token（Runner/查询退出即吊销），并拒绝带 `Forwarded`、`X-Forwarde
 | `/api/auth/me`、profile、password、sessions、avatar | Login，仅本人                                                                     |
 | `/api/auth/2fa/*`                                   | Login，仅本人；访客 403；开启、关闭需当前密码                                     |
 | `/api/auth/passkeys*`                               | Login，仅本人；访客 403；添加需当前密码（开了二次验证还要验证码），删除需当前密码 |
+| `/api/auth/pair-codes`                              | Login，仅本人；访客 403；需当前密码（开了二次验证还要验证码）                     |
 | `/api/agent-profiles/*`                             | Login，仅本人 Agent                                                               |
 | `/api/channel-accounts/*`                           | Login，仅本人渠道账号                                                             |
 | `/api/skills/*`                                     | Login，仅本人用户 Skills                                                          |
@@ -78,6 +84,7 @@ token（Runner/查询退出即吊销），并拒绝带 `Forwarded`、`X-Forwarde
 | `/api/usage/*`                                      | Login；普通用户只见本人，管理视图再按角色过滤                                     |
 | `/api/billing/my/*`                                 | Login，仅本人                                                                     |
 | `/api/push/*`                                       | Login，仅本人订阅；访客 403                                                       |
+| `/api/inbox/pending-questions`                      | Login；只列 `canViewGroup` 可见工作区的会话；Host 再加 admin 或访客授权           |
 
 产品级 Agent 删除前必须先迁移其工作区（`migrate-and-delete` 一次性迁移并归档，
 目标也必须是本人的 active Agent）。复制、导入不授予宿主机资源：非 admin 得到的
@@ -149,6 +156,32 @@ Host 工作区要求 admin。Office 预览（`files/office-preview/:path`）与�
 
 Pin 是当前用户自己的偏好，只要求 Access，不修改共享工作区状态。
 
+### 4.2.1 额外挂载
+
+宿主机目录和存储源挂进容器工作区（`additional_mounts`）是部署级授权，由管理员设置，
+工作区所有者决定能挂什么：
+
+| 操作                                            | 有效的 admin           | member                         | 访客 |
+| ----------------------------------------------- | ---------------------- | ------------------------------ | ---- |
+| 创建工作区时带 `additional_mounts`              | 允许，仅自己的工作区   | 403                            | 403  |
+| `PATCH /api/groups/:jid` 的 `additional_mounts` | 允许，任何人的工作区   | 自己的工作区 403，别人的 404   | 403  |
+| 自己的容器工作区挂宿主机目录（每次启动判定）    | allowlist 任意根及其下 | 只有 `allowedUserIds` 列出的根 | —    |
+| 自己的容器工作区挂存储源（每次启动判定）        | 允许                   | 拒绝                           | —    |
+| `nonMainReadOnly: true` 时读写挂载              | 仅自己的 Home          | 拒绝，包括 Home                | —    |
+
+- PATCH 的这个字段不经过 Modify，因此必须单独提交，不能借它改别人工作区的其他设置，响应也
+  不返回工作区内容。
+- 成员只能挂授权根本身，不能挂根下的子目录；根要按真实路径填写，挂载路径下不能有该成员
+  无权使用或权限更低的根，也不能位于成员可写的另一个根之下。授权根的上级目录必须对成员
+  不可写，这由管理员保证。原因与完整规则见 `docs/API.md`「工作区、消息和运行控制」。
+- 成员工作区的挂载目标只能是 `/workspace/extra` 下的单级目录名，启动前该位置是符号链接时
+  拒绝启动。
+- 判定读取当时的数据库和 allowlist，不信任已保存的配置；工作区行的其他写入不改动已保存的
+  挂载（`setRegisteredGroup` 的 `replaceContainerConfig`）。
+- 停用或删除成员先写入、注销会话，再停掉其全部 Runner；停不下来返回 503
+  （`persisted: true`），Runner 停下之前这些工作区不再启动。管理员失去有效 admin 身份时
+  先停 Runner 再写入。收回授权的停止不等当前这一轮结束，包括正在安装 Skill 的 Runner。
+
 ### 4.3 Delete
 
 Home Workspace 永远不可删除。其他工作区必须通过 Modify，删除过程会：
@@ -196,6 +229,14 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 列表相同：只有能读取该聊天历史的用户可读；admin 没有跨 owner bypass，无权限与不存在
 都返回 404。
 
+### 4.3.2 后台任务观测
+
+`GET /api/groups/:jid/agents/:agentId/background-tasks` 和
+`GET /api/groups/:jid/agents/:agentId/background-tasks/:taskId/output` 仅限 Web 工作区主人，
+Host 另需 admin。访客返回 403，非主人（含其他 admin）、无 Host 权限或会话不匹配均返回 404。
+`background_tasks_updated` 只推送给主人，断线续传同样。主动模式沿用当前过程可见性，不返回原始输出。
+访客仍能看到原有的工具、工作流和子代理活动；任务输出文件路径、控制请求标识和断点答复不进共享快照。
+
 ### 4.4 环境变量
 
 `GET|PUT /api/groups/:jid/env`：
@@ -207,14 +248,22 @@ Memory 随 Workspace 保留，不跨 Workspace 复制。
 
 ### 4.5 Workspace Memory v2
 
-`/api/memory/workspaces/:workspaceJid/items*` 先要求 Login，再按 URL 中的
-Workspace JID 执行资源级授权：
+`/api/memory/workspaces/:workspaceJid/items*` 和 `/api/memory/workspaces/:workspaceJid/consolidate/*`
+先要求 Login，再按 URL 中的 Workspace JID 执行资源级授权：
 
-| 操作                             | 权限                                               |
-| -------------------------------- | -------------------------------------------------- |
-| GET 列表、搜索、详情、versions   | `canAccessGroup()`，当前用户必须是 Workspace owner |
-| POST、PATCH、DELETE              | `canModifyGroup()`，当前用户必须是 Workspace owner |
-| POST `.../confirm`、`.../reject` | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| 操作                                                                | 权限                                               |
+| ------------------------------------------------------------------- | -------------------------------------------------- |
+| GET 列表、搜索、详情、versions                                      | `canAccessGroup()`，当前用户必须是 Workspace owner |
+| POST、PATCH、DELETE                                                 | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| POST `.../confirm`、`.../reject`                                    | `canModifyGroup()`，当前用户必须是 Workspace owner |
+| GET `consolidate/recent`                                            | `canModifyGroup()`，仅有效工作区的主人，访客拒绝   |
+| POST `consolidate/preview`、`consolidate/apply`、`consolidate/undo` | `canModifyGroup()`，仅有效工作区的主人，访客拒绝   |
+
+整理仅限 `web:*` 工作区，Host 工作区的主人还须是 admin。仅处理 `active` 的普通记忆，不处理提议和系统保留项。预览另查计费权限；应用和撤销不调用模型。
+最近操作列表和撤销仅认本工作区主人在本记忆库中应用整理时生成的服务端回执，不提供任意历史查询。
+列表和撤销逐项核对全部来源版本及操作人，列表只返回仍可撤销的最近 12 项操作及原条目短标签，
+不调用模型。撤销时在事务内重新核对，
+不接受客户端提供的旧值、来源列表或自填 `provenance` 作为恢复依据。普通 `PATCH` 不可复活 `deleted`。
 
 admin 没有跨 owner bypass。目标 Workspace/item 不存在或授权失败均返回 404，不能据此
 枚举其他用户的 Workspace 或 Memory。客户端必须使用 `/api/workspaces` 返回的 JID，
@@ -241,6 +290,12 @@ provider、跨主人的各个渠道账号进行：sender 由平台给出、不�
 唯一，只在同一渠道账号内比较；不同 provider 的相同值不算同一人；其他用户的注册与身份永远不算；群成员按自己的 sender 判定，不因所在的群而成为主人。自动化运行、
 `work_item_input` 等宿主合成的输入永远不算主人亲自发起。`install_skill`、自动化的 owner 轮次、
 `work_delegate` 与 `session_list` 的主人轮次、HappyClaw Owner Profile 用同一判定。
+
+被停止或插话打断的一轮不再是当前轮次。只有对 `inputTurnId` 签过名的请求（写工作区记忆、
+Owner Profile）按它指明的那一轮精确判定，之后的一轮因此只看自己的输入。其他工具请求里的
+`inputTurnId` 是 Runner 自报的，没有签名，不能用来排除被打断的那一轮：自动化、派发、会话查询、
+`install_skill`、`uninstall_skill`、`agent_profile_*`、`fresh_window` 仍把它算在内，直到其后
+有一轮完成；被打断的是主人自己的一轮时不受影响。
 
 写入一律要求 Runner 的 HMAC 写能力；proposed 只有 owner 在 Web 确认后才生效。
 Sub-Agent 的只读限制由 PreToolUse hook 与主进程
@@ -286,14 +341,37 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 
 访客拒绝是 403：guest guard 的放行清单不含这些路由，处理器也再拒绝一次。工作项事件
 `work_item_updated` 只推给工作区主人。多任务模式的派发型工作项（`origin='delegated'`）
-走同一组路由和同一张表，访客同样看不到，也不能停止。
+走同一组路由和同一张表，访客同样看不到，也不能停止。会话列表中的 `work_item_origin` 也按上述
+主人和 Host 权限返回；获授权的访客能看到会话类型 `source_kind='work_item'`，不返回工作项来源。
 
 派发由 Agent 工具发起，不经过 HTTP，宿主在 IPC 侧把关：`work_delegate` 只接受多任务
 工作区里普通会话（不是团队路由或执行会话，也不是 spawn 或独立 worktree 会话）中由工作区
 主人亲自发起的轮次，判定与 `install_skill` 相同（执行中和已排队的每条输入都必须是主人本人
 的人工输入；处理回报的 `work_item_input` 轮次和自动化轮次都不算），请求还必须用
-`inputTurnId` 指明这一轮，过期的请求不借用当前轮次；另有每会话 3 个、每工作区 5 个
-未结束派发的上限和计费闸门。`work_stop`、`work_followup` 只能作用于本会话派出的工作项，
+`inputTurnId` 指明这一轮，过期的请求不借用当前轮次。派发受计费闸门和三组上限约束：
+
+- 活跃任务：默认每个派出会话 3 个、每个工作区 5 个；`DELEGATED_OPEN_PER_SESSION`（1–20）
+  和 `DELEGATED_OPEN_PER_WORKSPACE`（1–50）可覆盖。工作区未指定有效值时取 5 和会话上限的较大值，
+  显式设置可低于会话上限。`blocked` 等待回答不计入，恢复前必须同时取得两级名额。
+- 未结束任务：分别为对应活跃上限的两倍，默认每会话 6 个、每工作区 10 个，含 `blocked`。
+- 主人一条输入累计 10 个，含已结束的任务。给同一个 Worker 跟进不算新派发。
+
+`work_delegate` 对处理 Worker 回报的轮次有一个例外，其他同闸门的能力（`install_skill`、
+Workspace Memory 直写、自动化、Agent Builder、Owner Profile、`work_stop`、`work_followup`）
+没有。Runner 手里的每条输入必须是主人本人的人工输入或本会话派出任务的回报，出现群成员或自动化
+的输入即拒绝；然后只看 `inputTurnId` 指明的那一批：
+
+- 有主人本人的输入：按主人亲自发起，来源和深度以那条输入为准；它之后已有回报交给 Runner 时拒绝。
+- 全是回报：每个任务在这一批里的最后一条都必须是 `ready`，任务的 `outcome` 为 `completed`，派出时
+  的来源是 Web 或私聊（会话类型未知按群聊处理），派出会话没有绑定群聊、也不是话题会话；被停止的轮次
+  不能再派。连续续派的深度取全部在途回报的最大值加一，不超过 `DELEGATED_MAX_CHAIN_DEPTH`（默认 4，
+  0 关闭）。
+- 请求到此为止：主人显式停止（`/break`、停止按钮）原输入那一轮或处理它回报的一轮，撤回原消息
+  （那一轮早已结束也算），或 `/break` 时它的回报正在排队，之后同一请求的回报都不能再续派，也不带
+  `chain`，但照常转述，已派出的 Worker 不受影响。原输入在库里已取消或被删除时同样拒绝。`/steer` 和
+  「发送」的中断不算停止。
+
+`work_stop`、`work_followup` 只能作用于本会话派出的工作项，
 并且同样只接受主人亲自发起的轮次；只读的 `work_delegations` 不受此限。工作区切回单任务
 后，有过派发的会话仍可用这三个工具跟进已派出的任务，只是不能再派新的。团队会话调用这四个
 工具一律被拒绝；派发型 Worker 被收走的工具与团队执行会话相同。
@@ -329,12 +407,20 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 | 邀请码                                                  | `manage_invites`                                    |
 | 审计日志和导出                                          | `view_audit_log`                                    |
 | `/api/billing/admin/*`                                  | `manage_billing`                                    |
-| `/api/docker/pull`、运行监控管理                        | `manage_system_config`                              |
+| `/api/docker/pull`、运行监控页面                        | `manage_system_config`                              |
+| `GET /api/status`、`GET /api/status/groups`             | 已登录的非访客，按下述规则返回                      |
 | `/api/status/channel-outbox/*` 人工裁决                 | `manage_system_config`                              |
 | 系统外观读写（`GET/PUT /api/config/appearance`）        | `manage_system_config`                              |
 | 品牌资源上传/删除（图标、横幅头像文件写入）             | admin（`adminRoleMiddleware`）                      |
 | 存储源（`/api/config/storage-sources*`）                | admin（`adminRoleMiddleware`）；密码只写不读        |
 | `POST /api/groups/:jid/reset-owner`                     | admin break-glass，同时仍验证目标资源               |
+
+两个状态接口都拒绝访客（403），即使已获工作区查看授权。成员只看到自己可访问的容器工作区，
+进程和排队统计也只计这个范围。admin 可查看全局排障状态，包括会话 JID、账号、执行模式、
+进程标识和模型连接。`GET /api/status` 展示名称和提供跳转仍需 `canAccessGroup` 通过，
+Host 工作区还要求 admin。对他人或已失效的工作区，`workspaceName`、`workspaceFolder`、
+`groupFolder`、`sessionId` 和 `sessionName` 均为 `null`，进程标识里的目录段也会隐藏。
+轻量接口 `/api/status/groups` 不带名称和目录。
 
 系统 MCP 默认仅 admin 可用；只有显式设置为 shared 后，普通成员的 Agent 才能进入
 有效能力清单。API 不回传 Secret 明文。
@@ -363,6 +449,13 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 | Docker Build 流                        | 对应系统管理权限                   |
 
 不能仅依赖 `terminal_start` 的历史授权；终端 owner 映射和连接关闭清理是协议的一部分。
+
+断线续传（`/ws?resume=1`，见 `docs/API.md`「断线恢复」）补发的每一帧都按**当前**的角色、工作区归属和
+访客授权重新判断，规则与实时广播是同一个函数：帧按用户分流保存，记着它显示在哪个工作区、是否只给
+owner。访客授权被撤回、工作区换了主人或 admin 被降级之后，之前的帧不会补发，ack 以 `gap: true` 告知
+有帧没补上；停用的账号和它的访客在升级连接时就被拒绝（401）。访客流里只有访客版本的帧（没有
+token 用量、worktree、前置检查输出和工作项）。已删除、撤回或因降低过程可见性而不再显示的内容，从所有
+用户的缓冲里丢掉，不会补发。
 
 ## 8. IM 响应对象与激活
 
@@ -509,14 +602,16 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   不变。读取路径单独使用 `canViewGroup` = Access ∨ 有效授权。有效授权要求：授权行
   存在；访客 active；owner active 且能持有访客；工作区 `created_by` 仍是授权 owner。
   IM 行与 `#agent:` 虚拟 JID 先解析到所属 `web:*` 工作区再判断。
-- 全局 Guard 挂在 `/api/*` 所有路由之前（`authMiddleware` 再查一次）：访客请求只放行
+- 全局 Guard 挂在 `/api/*` 所有路由之前（`authMiddleware` 再查一次，Cookie 与 Bearer 会话
+  相同）：访客请求只放行
   `GUEST_ROUTE_ALLOWLIST` 中的 (方法, 路径)，其余一律 403
   `Guest accounts are read-only`，新路由默认拒绝。每次访客请求都重新读取 owner
   状态，owner 被禁用/删除或 `allowMemberGuests` 关闭（member owner）后立即 403，
   登录也失败；owner 被禁用/删除时同时注销其访客的会话。
-- 放行清单：Public 登录相关接口（含 `POST /api/auth/login/2fa`、`POST /api/auth/passkey/login[/options]`）、`GET /api/auth/me`、`POST /api/auth/logout`、
+- 放行清单：Public 登录相关接口（含 `POST /api/auth/login/2fa`、`POST /api/auth/passkey/login[/options]`、`POST /api/auth/pair-codes/redeem`）、`GET /api/auth/me`、`POST /api/auth/logout`、
   `PUT /api/auth/password`、`GET/DELETE /api/auth/sessions[/:id]`；
   `GET /api/groups`、`GET /api/groups/:jid/{messages,agents,sessions}`、消息附件原图、
+  `GET /api/inbox/pending-questions`（只含已授权工作区）、
   `GET /api/groups/:jid/turn-traces/:turnId`、`GET /api/follow-ups`、
   `GET /api/workspaces[/:jid]`；`GET /api/groups/:jid/files` 与
   `files/{download,preview,office-preview,content}/:path`；Workspace Memory 的列表、搜索、条目和版本；
@@ -536,7 +631,9 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   `*.keystore`、`id_rsa*`/`id_dsa*`/`id_ecdsa*`/`id_ed25519*`、`credentials.json`，
   以及 `logs`、`conversations`。名称比较不区分大小写；符号链接按真实路径判断，
   指向文件根之外的一律隐藏；文件根随 `?agentId=` 解析（独立 worktree 会话为其
-  worktree）。列表不返回绝对路径。owner 不受影响。
+  worktree）。列表不返回绝对路径。`send_file` 发出的文件路径或文件名命中这些名称时，
+  消息历史与 `new_message` 里不带它的文件名、路径和大小；工作区与会话列表的最新消息预览
+  一律不写所发文件的名字。owner 不受影响。
 - 自动化：访客在服务里是 `viewer` 调用者，只列出已授权工作区的自动化及其运行记录，
   前置检查命令、脚本命令和前置检查输出一律去掉（REST 与 WebSocket 相同）；所有写
   操作（包括标记已读）403。

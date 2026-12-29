@@ -53,6 +53,7 @@ function host(teamRole: Record<string, unknown>) {
     takeRecallStop: () => undefined,
     agentRecallSuppression: false,
     agentRecalledInputIds: new Set(),
+    agentInterruptedInputId: null,
     agentChannelTurnRuntimes: new Map(),
     activateAgentProjectionForInput: vi.fn(async () => {}),
     resolveProviderFailureClass: () => 'quota',
@@ -275,6 +276,31 @@ describe('the stream event each output shows stuck recovery', () => {
       run.emit({ status: 'success', result: null, newSessionId: 's-1' }),
     ).rejects.toBe(STOP);
     expect(serving).toHaveBeenLastCalledWith(LANE, undefined);
+  });
+
+  test("the model's first output of a turn lets a steer held for it through", async () => {
+    const run = host(DELEGATED);
+    run.globals.bindRunnerActiveIpcCoverage = vi.fn(() => {
+      throw STOP;
+    });
+    const releaseHeldSteer = vi.fn();
+    run.globals.releaseHeldSteer = releaseHeldSteer;
+    const queue = run.globals.queue as {
+      markRunnerServingQuery: ReturnType<typeof vi.fn>;
+    };
+    const emit = () =>
+      expect(
+        run.emit({
+          status: 'stream',
+          result: null,
+          streamEvent: { eventType: 'text_delta', queryRunId: 'query-2' },
+        }),
+      ).rejects.toBe(STOP);
+    queue.markRunnerServingQuery.mockReturnValueOnce(true);
+    await emit();
+    await emit();
+    expect(releaseHeldSteer).toHaveBeenCalledTimes(1);
+    expect(releaseHeldSteer).toHaveBeenCalledWith(LANE);
   });
 });
 
