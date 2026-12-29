@@ -296,6 +296,7 @@ describe('GET /:jid/model-selection', () => {
         id: 'official',
         name: 'Claude 官方',
         kind: 'official',
+        runner: 'claude',
         model: 'opus',
         usable: true,
         models: [
@@ -317,6 +318,7 @@ describe('GET /:jid/model-selection', () => {
         id: 'chatgpt',
         name: 'ChatGPT 订阅',
         kind: 'codex',
+        runner: 'claude',
         model: 'gpt-6-sol',
         usable: true,
       },
@@ -324,6 +326,7 @@ describe('GET /:jid/model-selection', () => {
         id: 'glm',
         name: 'GLM',
         kind: 'third_party',
+        runner: 'claude',
         model: 'glm-5.3',
         usable: true,
         models: [
@@ -367,6 +370,7 @@ describe('GET /:jid/model-selection', () => {
         id: 'copy',
         name: 'GLM (副本)',
         kind: 'third_party',
+        runner: 'claude',
         model: 'glm-5.3',
         usable: false,
         models: [

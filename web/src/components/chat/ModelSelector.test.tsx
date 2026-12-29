@@ -448,8 +448,8 @@ describe('the trigger', () => {
     );
     expect(trigger().textContent).toBe('glm-5.3');
     expect(trigger().disabled).toBe(true);
-    // The full 「连接 · 模型」 is still readable.
-    expect(trigger().title).toBe('GLM · glm-5.3');
+    // The full 「连接 · 模型 · runner」 is still readable.
+    expect(trigger().title).toBe('GLM · glm-5.3 · cc-runner');
   });
 
   test('is plain text at rest and filled on hover or while open', async () => {
